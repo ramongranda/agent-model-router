@@ -93,8 +93,9 @@ amr doctor --json --publish
 
 ## Ecosystem integration
 
-- **Agent Memory Studio**: `amr serve` and `amr doctor --json` publish a sanitized `agent.router.v1` snapshot to `~/.agent-memory-studio/router.json` (see [contracts/router-v1.md](contracts/router-v1.md)), using the same `checks[].status` (`ok`/`error`/`skip`) format as `agent-devops-kit doctor --json`.
-- **Agent Memory Kit**: Shares the `agent-memory-kit` OS keyring namespace (ready to switch directly to `amk-vault` once merged onto `agent-memory-kit/main`) and ships [skills/amr-guide/SKILL.md](skills/amr-guide/SKILL.md) in the 2-file `amk-skills` format.
+- **Agent Memory Studio**: `amr serve`, `amr doctor --json --publish` and `amr evaluate --publish --no-benchmark` publish a sanitized `agent.router.v1` snapshot to `~/.agent-memory-studio/router.json` (see [contracts/router-v1.md](contracts/router-v1.md)), using the same `checks[].status` (`ok`/`error`/`skip`) format as `agent-devops-kit doctor --json`.
+- **Agent Memory Kit** — Run `amr sync-memory --repo /path/to/bound/repo` to append a scoped decision under `amr.routing.matrix`. AMR checks the source and current checksum before revising it. Detection of the `amk` executable alone does not verify a repository binding. AMR still uses its own keyring adapter. See [amr-guide](skills/amr-guide/SKILL.md).
+- **ECC** — `amr route --json` returns recommended workflow names in `ecc_workflows`. The client must load and run those skills. Selecting a mode does not execute a review.
 - **SkyVektor & Agent DevOps Kit**: Any coding agent using `amr` gets automatic fast/reasoning lane routing when running SkyVektor mock suites or DevOps Kit diagnostics, without touching MCP permissions or credential boundaries.
 
 ## Development & verification
@@ -104,5 +105,7 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --locked
 ```
+
+On Linux, build the debug binaries for AMR and the adjacent `agent-memory-studio` checkout first. With `amk`, `basic-memory`, Git and Python 3 on PATH, run `python3 tests/ecosystem.py`. The test creates a disposable repository and vault under `target/`, serves a loopback model catalog, and checks scoped revisions and all four Studio modes without provider credentials.
 
 See [PLAN.md](PLAN.md) for the milestone roadmap and [AGENTS.md](AGENTS.md) for repository workflow rules.

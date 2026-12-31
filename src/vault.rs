@@ -15,6 +15,20 @@ pub struct VaultEntry {
     id: String,
 }
 
+// The Linux Secret Service adapter runs its own Tokio runtime. Keep synchronous
+// keyring operations outside any caller runtime, including current-thread tests.
+fn keyring_call<T: Send>(op: impl FnOnce() -> Result<T, String> + Send) -> Result<T, String> {
+    if cfg!(target_os = "linux") && tokio::runtime::Handle::try_current().is_ok() {
+        return std::thread::scope(|scope| {
+            scope
+                .spawn(op)
+                .join()
+                .map_err(|_| "keyring worker failed".to_string())?
+        });
+    }
+    op()
+}
+
 impl VaultEntry {
     pub fn new(provider: &str, endpoint: &str, account: &str) -> Self {
         let mut hash = Sha256::new();
@@ -44,32 +58,38 @@ impl VaultEntry {
     }
 
     pub fn load(&self) -> Result<Option<Secret>, String> {
-        let entry = keyring::Entry::new(KEYRING_SERVICE, &self.id)
-            .map_err(|e| format!("keyring unavailable: {e}"))?;
-        match entry.get_password() {
-            Ok(pw) => Ok(Some(Zeroizing::new(pw))),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(format!("keyring read failed: {e}")),
-        }
+        keyring_call(|| {
+            let entry = keyring::Entry::new(KEYRING_SERVICE, &self.id)
+                .map_err(|e| format!("keyring unavailable: {e}"))?;
+            match entry.get_password() {
+                Ok(pw) => Ok(Some(Zeroizing::new(pw))),
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(e) => Err(format!("keyring read failed: {e}")),
+            }
+        })
     }
 
     pub fn save(&self, value: &str) -> Result<(), String> {
         validate_secret(value)?;
-        let entry = keyring::Entry::new(KEYRING_SERVICE, &self.id)
-            .map_err(|e| format!("keyring unavailable: {e}"))?;
-        entry
-            .set_password(value)
-            .map_err(|e| format!("keyring write failed: {e}"))
+        keyring_call(|| {
+            let entry = keyring::Entry::new(KEYRING_SERVICE, &self.id)
+                .map_err(|e| format!("keyring unavailable: {e}"))?;
+            entry
+                .set_password(value)
+                .map_err(|e| format!("keyring write failed: {e}"))
+        })
     }
 
     pub fn remove(&self) -> Result<bool, String> {
-        let entry = keyring::Entry::new(KEYRING_SERVICE, &self.id)
-            .map_err(|e| format!("keyring unavailable: {e}"))?;
-        match entry.delete_credential() {
-            Ok(()) => Ok(true),
-            Err(keyring::Error::NoEntry) => Ok(false),
-            Err(e) => Err(format!("keyring delete failed: {e}")),
-        }
+        keyring_call(|| {
+            let entry = keyring::Entry::new(KEYRING_SERVICE, &self.id)
+                .map_err(|e| format!("keyring unavailable: {e}"))?;
+            match entry.delete_credential() {
+                Ok(()) => Ok(true),
+                Err(keyring::Error::NoEntry) => Ok(false),
+                Err(e) => Err(format!("keyring delete failed: {e}")),
+            }
+        })
     }
 
     pub fn probe_keyring() -> Result<(), String> {
@@ -98,6 +118,14 @@ pub enum AuthMode {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn secret_service_runs_outside_tokio() {
+        assert!(
+            super::keyring_call(|| Ok(tokio::runtime::Handle::try_current().is_err())).unwrap()
+        );
+    }
+
     use super::*;
 
     #[test]

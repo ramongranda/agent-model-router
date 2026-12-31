@@ -229,22 +229,50 @@ pub async fn sync_matrix_to_amk(repo: &Path, matrix: &EvaluationMatrix) -> Resul
         )
     };
 
+    const KEY: &str = "amr.routing.matrix";
+    const SOURCE: &str = "amr:agent.router.v1";
+    if summary.chars().count() > 2048 || summary.chars().any(char::is_control) {
+        return Err("routing summary exceeds AMK input limits".into());
+    }
+    let review = amk_call(repo, "review", serde_json::json!({"key":KEY})).await?;
+    let base = match review["status"].as_str() {
+        Some("empty") => None,
+        Some("ok") => {
+            let rows = review["revisions"]
+                .as_array()
+                .ok_or("missing AMK revisions")?;
+            if rows.is_empty() || rows.iter().any(|row| row["source"] != SOURCE) {
+                return Err("refusing to revise a non-router decision".into());
+            }
+            Some(review["checksum"].as_str().ok_or("missing AMK checksum")?)
+        }
+        _ => return Err("unexpected AMK review status".into()),
+    };
     let payload = serde_json::json!({
-        "key": "amr.routing.matrix",
-        "kind": "decision",
-        "title": "Agent Model Router evaluated task matrix",
-        "summary": summary,
-        "op": uuid::Uuid::new_v4().to_string(),
-        "sources": ["agent-model-router/contracts/router-v1.schema.json"]
+        "key": KEY, "base": base, "kind": "decision",
+        "text": summary, "reason": "Record evaluated task assignments for the bound repository.",
+        "source": SOURCE, "op": uuid::Uuid::new_v4().to_string()
     });
+    let result = amk_call(repo, "record", payload).await?;
+    match result["status"].as_str() {
+        Some("created" | "updated" | "unchanged") => Ok(result.to_string()),
+        Some("conflict" | "stale") => Err("AMK decision changed; review before retrying".into()),
+        _ => Err("unexpected AMK record status".into()),
+    }
+}
 
+async fn amk_call(
+    repo: &Path,
+    action: &str,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
     let mut child = tokio::process::Command::new("amk")
         .arg("--repo")
         .arg(repo)
-        .arg("record")
+        .arg(action)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| "amk CLI not found on PATH; install Agent Memory Kit first".to_string())?;
@@ -259,18 +287,16 @@ pub async fn sync_matrix_to_amk(repo: &Path, matrix: &EvaluationMatrix) -> Resul
 
     let out = tokio::time::timeout(std::time::Duration::from_secs(15), child.wait_with_output())
         .await
-        .map_err(|_| "amk record timed out after 15s".to_string())?
-        .map_err(|e| format!("amk record failed: {e}"))?;
+        .map_err(|_| format!("amk {action} timed out after 15s"))?
+        .map_err(|e| format!("amk {action} failed: {e}"))?;
 
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            format!("amk record exited with {}", out.status)
-        } else {
-            format!("amk record failed: {stderr}")
-        });
+        return Err(format!(
+            "amk {action} exited with {} (check repository binding)",
+            out.status
+        ));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    serde_json::from_slice(&out.stdout).map_err(|_| format!("invalid amk {action} response"))
 }
 
 #[cfg(test)]

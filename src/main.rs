@@ -94,7 +94,7 @@ enum Command {
         #[arg(long, default_value = "http://127.0.0.1:8787")]
         url: String,
     },
-    /// Persist sanitized routing evaluation summary into Agent Memory Kit (AMK) global memory
+    /// Persist sanitized routing evaluation summary into the bound Agent Memory Kit repository
     SyncMemory {
         /// Bound repository path passed to `amk --repo`
         #[arg(long, default_value = ".")]
@@ -262,7 +262,7 @@ async fn run_evaluate(
             Some(&ledger),
             mode,
         );
-        let _ = write_studio_report(&report);
+        write_studio_report(&report)?;
     }
 
     if as_json {
@@ -465,7 +465,7 @@ async fn run_doctor(mode_raw: &str, as_json: bool, publish: bool) -> Result<(), 
         mode,
     );
     if publish {
-        let _ = write_studio_report(&report);
+        write_studio_report(&report)?;
     }
     if as_json {
         println!(
