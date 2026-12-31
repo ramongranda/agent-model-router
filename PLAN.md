@@ -1,47 +1,34 @@
 # Agent Model Router — Development Plan
 
-**Revision 1 · 31 December 2026 · Implementation plan**
+**Revision 2 · 31 December 2026 · Implementation plan**
 
 ## Goal and boundaries
 
-Provide a single zero-config Rust binary (`amr`) that coding agents (**Codex**, **GitHub Copilot**, **Gemini CLI**, **OpenCode**) and the rest of the **Agent** ecosystem can use to automatically discover available models and route every turn to the best model for the task—requiring **no manual routing config files**, only provider authentication (API key or web/OAuth login).
+Provide a single zero-config Rust binary (`amr`) that coding agents (**Codex**, **GitHub Copilot**, **Gemini CLI**, **OpenCode**) and the rest of the **Agent** ecosystem can use to automatically discover available models across all connected providers and route every turn to the best quality/cost model for the task—requiring **no manual routing config files**, only provider authentication (API key or web/OAuth login).
 
 ```mermaid
 flowchart LR
   Agents["Codex / OpenCode / Gemini CLI / Copilot"] -->|HTTP loopback 127.0.0.1| AMR["agent-model-router (Rust / Axum)"]
-  AMR -->|Secrets only| Vault["OS Keyring (amk-vault namespace)"]
-  AMR -->|Live catalog + inference| Providers["OpenAI / GitHub Models / Gemini / Anthropic / Ollama"]
-  AMR -->|agent.router.v1 JSON| Studio["Agent Memory Studio (~/.agent-memory-studio/router.json)"]
-  AMR -.->|Optional outcome memory| AMK["Agent Memory Kit (amk CLI)"]
+  AMR -->|Secrets only| Vault["OS Keyring (amk-vault on AMK main)"]
+  AMR -->|Live catalog + SSE inference| Providers["OpenAI / GitHub Models / Gemini / Anthropic / Ollama"]
+  AMR -->|agent.router.v1 JSON| Studio["Agent Memory Studio (Agentes + Reevaluar + Mobile)"]
+  AMR <-->|Empirical outcomes + sync-memory| AMK["Agent Memory Kit (Global Memory)"]
 ```
 
-### Non-goals
-- No plaintext YAML/TOML routing files required for normal operation.
-- No storing API keys or OAuth tokens in Git, Markdown vaults, logs, or telemetry JSON.
-- No bypassing client permissions, MCP boundaries, or provider terms of service.
+### Design & ecosystem boundary
+- **Zero routing config files** for normal operation; secrets stay exclusively in the OS keyring (`amk-vault`) or standard environment variables.
+- **Zero prompts, outputs, or secrets** in `router.json`, `outcomes.json`, `doctor --json`, or AMK memory summaries.
+- **ECC vs. Rust harness boundary:** keep [affaan-m/ECC](https://github.com/affaan-m/ECC) as the upstream source for engineering workflow skills (`eval-harness`, `rust-testing`, `verification-loop`); implement only the **executable, deterministic Rust model benchmark harness** inside `agent-model-router` so evaluations run natively with zero Node/Python runtime dependencies and zero LLM-judge cost.
 
 ---
 
 ## Milestones
 
-| Milestone | Scope | Exit criteria |
-| --- | --- | --- |
-| **M0 · Baseline & Contracts** | Rust 2024 crate, `unsafe_code = "forbid"`, MIT license, `contracts/router-v1.*`, `skills/amr-guide`, CI (`fmt`, `clippy`, `test`) on Linux, Windows and macOS. | Clean builds and unit tests pass on all three OSes; `agent.router.v1` schema validated. |
-| **M1 · Zero-Config Auth & Keyring** | OS keyring storage (`amr auth key|login|status|remove`), GitHub Device Flow web auth, passive env-var & local Ollama/LM Studio detection. Align directly with `amk-vault` once merged to `agent-memory-kit/main`. | Zero secret files written; failed keyring fails closed without writing plaintext; `Zeroizing` buffers everywhere. |
-| **M2 · Live Model Auto-Discovery** | Parallel live catalog discovery across OpenAI, Anthropic, Gemini, GitHub Models, OpenRouter, Ollama, LM Studio; capability inference (`fast`, `balanced`, `reasoning`, `vision`, context window, tool support) and optional latency probes. | `amr discover` ranks real and mock provider catalogs deterministically with zero config files. |
-| **M3 · Cache-Friendly Router & Proxy** | `<1 ms` deterministic turn classifier, session turn-pinning (preserves prompt cache across tool calls), automatic escalation on failure/correction, cooldown-based failover, and loopback Axum proxy supporting OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and Gemini `generateContent` (with SSE streaming). | Mock upstream E2E tests pass for routing, turn-pinning, escalation, failover, and protocol translation. |
-| **M4 · Ecosystem & Client Integration** | `amr connect codex|opencode|gemini|copilot` (safe, reversible setup), Studio `router.json` integration (`agent-memory-studio/crates/server/src/live.rs`), `amk-skills` catalog integration, and optional AMK routing-outcome recording. | `amr doctor --json` consumed by Studio; `amr-guide` passes `amk-skills` validation; at least 2 real coding clients verified end-to-end. |
-| **M5 · Release Packaging** | Signed/checksummed releases for Linux, Windows, and macOS (`x86_64` + `arm64`), rollback instructions, and latency/cost benchmark report. | Second operator reproduces zero-config setup and verifies token/cost savings on synthetic coding benchmarks. |
-
----
-
-## Ecosystem integration contracts
-
-1. **Agent Memory Kit (`agent-memory-kit`)**
-   - Uses the same `agent-memory-kit` / `vault-v1` credential hashing and OS keyring conventions so that once `crates/amk-vault` is merged from `feature/portable-vault` to `agent-memory-kit/main`, `agent-model-router` can adopt `amk-vault` directly with zero credential migration.
-   - Ships `skills/amr-guide/SKILL.md` + `skills/amr-guide/agents/openai.yaml` matching `amk-setup`'s `amk-skills` contract.
-2. **Agent Memory Studio (`agent-memory-studio`)**
-   - Writes sanitized telemetry to `~/.agent-memory-studio/router.json` (or `STUDIO_ROUTER_REPORT`) conforming to `contracts/router-v1.schema.json`.
-   - `amr doctor --json` emits `checks[].status` strictly in `{"ok", "error", "skip"}`, matching `agent-devops-kit doctor --json`.
-3. **SkyVektor & Agent DevOps Kit**
-   - Work transparently behind any coding agent connected to `amr serve`, without sharing secrets or interfering with MCP stdio traffic.
+| Milestone | Scope | Status | Exit criteria |
+| --- | --- | --- | --- |
+| **M0 · Baseline & Contracts** | Rust 2024 crate, `unsafe_code = "forbid"`, MIT license, `contracts/router-v1.*`, `skills/amr-guide`, CI (`fmt`, `clippy`, `test`) on Linux, Windows and macOS. | **Done** | Clean builds and tests pass on Linux, Windows and macOS; `amr-guide` validated by `amk-skills`. |
+| **M1 · Zero-Config Auth & Keyring** | OS keyring storage (`amr auth key\|login\|status\|remove`), GitHub Device Flow web auth, passive env-var & local Ollama/LM Studio detection. | **Done** | Zero secret files written; `Zeroizing` buffers everywhere; compatible with `amk-vault` merged on `agent-memory-kit/main`. |
+| **M2 · Live Discovery & 16-Task Matrix** | Parallel live catalog discovery across OpenAI, Anthropic, Gemini, GitHub Models, OpenRouter, Ollama, LM Studio; 8-dimensional capability scoring across **16 task categories** (`architecture`, `coding`, `debugging`, `code_review`, `security`, `database_sql`, `devops_ci`, `testing`, `device_control`, `documentation`, `translation`, `atlassian`, `project_management`, `research`, `vision_ui`, `quick`). | **Done** | `amr evaluate` and `amr tasks` rank all discovered models deterministically across all connected providers. |
+| **M3 · Cache-Friendly Router, SSE & Empirical Ledger** | `<1 ms` bilingual (ES/EN) turn classifier, session turn-pinning (preserves prompt cache), escalation on failure, cooldown failover, true **SSE streaming passthrough** across OpenAI/Responses/Anthropic/Gemini, persistent metadata-only `OutcomeLedger` (`outcomes.json`), and token-savings tracking. | **Done** | Mock upstream E2E tests pass for discovery, routing, `auto:<task>`, SSE streaming, `429` failover, and `estimated_tokens_saved > 0`. |
+| **M4 · Quality/Cost Modes, Deterministic Rust Benchmark & Studio Re-evaluation** | Add zero-config optimization presets (`--mode economy\|balanced\|quality`), an opt-in **deterministic Rust benchmark harness** (`amr evaluate --benchmark`, `<500` tokens/model, 0 LLM-judge cost: strict JSON/tool schema, minimal code patch, EN↔ES technical translation preserving identifiers, TTFT & tokens/s), and direct invocation from **Agent Memory Studio's "Reevaluar modelos" button** (`POST /api/v1/router/reevaluate`) + AMK `sync-memory` / `amk brief` feedback loop. | **Planned** | Studio button re-evaluates all configured providers on demand (0-token fast mode + opt-in real benchmark), updates all 16 tasks live, persists verified scores to `outcomes.json` + AMK, and demonstrates measurable cost/token reduction at equal pass rate. |
+| **M5 · Release Packaging & Client Matrix** | Signed/checksummed releases for Linux, Windows, and macOS (`x86_64` + `arm64`), direct `amk-vault` adoption from `agent-memory-kit/main`, and real-client verification matrix (`Codex`, `OpenCode`, `Gemini CLI`, `Copilot`). | **Planned** | Second operator reproduces zero-config setup and verifies token/cost savings on real coding, Atlassian, and SkyVektor `device_control` workflows. |
