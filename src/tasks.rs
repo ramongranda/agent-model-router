@@ -527,8 +527,48 @@ pub fn score_model_for_task(
     task: TaskKind,
     provider_latency_ms: Option<u64>,
 ) -> (i32, String) {
+    score_model_for_task_with_mode(
+        m,
+        task,
+        provider_latency_ms,
+        crate::benchmark::OptimizationMode::Balanced,
+    )
+}
+
+/// Mode-aware task scoring. In `Military` mode, speed weight is redistributed into
+/// quality dimensions (vision/writing/coding + reasoning) and probe latency is ignored.
+pub fn score_model_for_task_with_mode(
+    m: &DiscoveredModel,
+    task: TaskKind,
+    provider_latency_ms: Option<u64>,
+    mode: crate::benchmark::OptimizationMode,
+) -> (i32, String) {
     let p = profile_model(m);
-    let w = task.weights();
+    let mut w = task.weights();
+    let is_military = mode == crate::benchmark::OptimizationMode::Military;
+    if is_military {
+        let redistributed = w.speed;
+        w.speed = 0;
+        let primary = redistributed * 6 / 10;
+        let secondary = redistributed - primary;
+        match task {
+            TaskKind::VisionUi | TaskKind::DeviceControl => {
+                w.vision += primary;
+                w.reasoning += secondary;
+            }
+            TaskKind::Documentation
+            | TaskKind::Translation
+            | TaskKind::Atlassian
+            | TaskKind::ProjectManagement => {
+                w.writing += primary;
+                w.reasoning += secondary;
+            }
+            _ => {
+                w.reasoning += primary;
+                w.coding += secondary;
+            }
+        }
+    }
 
     let weighted_sum = p.coding * w.coding
         + p.reasoning * w.reasoning
@@ -548,21 +588,25 @@ pub fn score_model_for_task(
     }
 
     // Factor in live observed latency (up to +/- 20 pts) so responsive providers win ties.
-    let latency_note = match provider_latency_ms {
-        Some(ms) if ms <= 250 => {
-            score += 20;
-            format!("fast probe {ms}ms")
+    let latency_note = if is_military {
+        "latency ignored (military)".to_string()
+    } else {
+        match provider_latency_ms {
+            Some(ms) if ms <= 250 => {
+                score += 20;
+                format!("fast probe {ms}ms")
+            }
+            Some(ms) if ms <= 800 => {
+                score += 10;
+                format!("probe {ms}ms")
+            }
+            Some(ms) if ms > 2500 => {
+                score -= 20;
+                format!("slow probe {ms}ms")
+            }
+            Some(ms) => format!("probe {ms}ms"),
+            None => "no latency sample".to_string(),
         }
-        Some(ms) if ms <= 800 => {
-            score += 10;
-            format!("probe {ms}ms")
-        }
-        Some(ms) if ms > 2500 => {
-            score -= 20;
-            format!("slow probe {ms}ms")
-        }
-        Some(ms) => format!("probe {ms}ms"),
-        None => "no latency sample".to_string(),
     };
 
     let rationale = format!(
@@ -621,15 +665,21 @@ pub fn rank_models_for_task_hybrid(
         .iter()
         .map(|m| {
             let lat = latency_by_provider.get(&m.provider).copied().flatten();
-            let (base_score, mut rationale) = score_model_for_task(m, task, lat);
+            let (base_score, mut rationale) = score_model_for_task_with_mode(m, task, lat, mode);
             let adj = ledger
-                .map(|l| l.adjustment(m.provider.spec().slug, &m.id, task))
+                .map(|l| l.adjustment_for_mode(m.provider.spec().slug, &m.id, task, mode))
                 .unwrap_or(0);
             let mode_adj = match mode {
                 crate::benchmark::OptimizationMode::Economy => (2 - i32::from(m.cost_tier)) * 55,
                 crate::benchmark::OptimizationMode::Balanced => 0,
                 crate::benchmark::OptimizationMode::Quality => {
                     (i32::from(m.quality_score) - 75) * 3
+                }
+                crate::benchmark::OptimizationMode::Military => {
+                    (i32::from(m.quality_score) - 70) * 6
+                        + if m.supports_reasoning { 90 } else { 0 }
+                        + if m.supports_tools { 30 } else { 0 }
+                        + if m.cost_tier <= 1 { -120 } else { 0 }
                 }
             };
             if adj != 0 {
@@ -1246,6 +1296,29 @@ mod tests {
             matches!(winner.provider.as_str(), "gemini" | "anthropic" | "openai"),
             "unexpected device_control winner: {}",
             winner.full_id
+        );
+    }
+
+    #[test]
+    fn military_mode_picks_frontier_model_even_on_quick_tasks() {
+        let catalog = multi_provider_catalog();
+        let balanced = rank_models_for_task_hybrid(
+            &catalog,
+            TaskKind::Quick,
+            None,
+            crate::benchmark::OptimizationMode::Balanced,
+        );
+        let military = rank_models_for_task_hybrid(
+            &catalog,
+            TaskKind::Quick,
+            None,
+            crate::benchmark::OptimizationMode::Military,
+        );
+        assert_eq!(balanced[0].0.id, "gpt-5-mini");
+        assert!(
+            matches!(military[0].0.id.as_str(), "o3" | "gemini-2.5-pro"),
+            "expected frontier reasoning model in military mode, got {}",
+            military[0].0.id
         );
     }
 }

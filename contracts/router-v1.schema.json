@@ -10,6 +10,8 @@
     "updated_at": { "type": "integer", "minimum": 0 },
     "listen_url": { "type": ["string", "null"] },
     "ok": { "type": "boolean" },
+    "mode": { "enum": ["economy", "balanced", "quality", "military"] },
+    "hybrid_ecc": { "type": "boolean" },
     "amk_memory_connected": { "type": "boolean" },
     "checks": {
       "type": "array",

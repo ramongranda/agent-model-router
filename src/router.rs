@@ -1,4 +1,4 @@
-use crate::benchmark::{OptimizationMode, ecc_workflows_for_task};
+use crate::benchmark::{OptimizationMode, detect_prompt_mode, ecc_workflows_for_task_and_mode};
 use crate::discovery::{Catalog, DiscoveredModel, Lane};
 use crate::outcomes::OutcomeLedger;
 use crate::tasks::{TaskKind, classify_task, rank_models_for_task_hybrid};
@@ -16,12 +16,15 @@ pub struct RouteRequest {
     pub has_images: bool,
     pub prior_turn_failed: bool,
     pub estimated_context_tokens: u32,
+    #[serde(default)]
+    pub mode_override: Option<OptimizationMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteDecision {
     pub task: TaskKind,
     pub lane: Lane,
+    pub mode: OptimizationMode,
     pub model: DiscoveredModel,
     pub score: i32,
     pub fallbacks: Vec<DiscoveredModel>,
@@ -82,30 +85,63 @@ impl RouterState {
         stats.requests += 1;
         drop(stats);
 
+        let is_military_alias = req
+            .requested_model
+            .as_deref()
+            .is_some_and(is_military_model_alias);
+        let (effective_mode, military_reason, effective_requested_model) = if is_military_alias {
+            (
+                OptimizationMode::Military,
+                Some("military-grade requested via model alias"),
+                None,
+            )
+        } else if let Some(m) = req.mode_override {
+            (m, None, req.requested_model.as_deref())
+        } else if let Some(m) = detect_prompt_mode(&req.prompt) {
+            (
+                m,
+                Some("grado militar detected in prompt"),
+                req.requested_model.as_deref(),
+            )
+        } else {
+            (self.mode, None, req.requested_model.as_deref())
+        };
+
         // 1. Honor explicit virtual task overrides (e.g. "auto:atlassian", "auto:testing"),
         //    virtual lane overrides ("auto:reasoning"), or exact model IDs.
-        if let Some(requested) = req.requested_model.as_deref()
+        if let Some(requested) = effective_requested_model
             && !requested.eq_ignore_ascii_case("auto")
             && !requested.trim().is_empty()
         {
             if let Some(lane) = parse_virtual_lane(requested) {
                 let task = default_task_for_lane(lane);
+                let reason = prepend_reason(
+                    military_reason,
+                    format!("explicit virtual lane '{requested}'"),
+                );
                 return self.select_from_lane(
                     catalog,
                     task,
                     lane,
+                    effective_mode,
                     req,
                     false,
-                    format!("explicit virtual lane '{requested}'"),
+                    reason,
                 );
             }
             if let Some(task) = TaskKind::from_slug(requested) {
+                let reason = prepend_reason(
+                    military_reason,
+                    format!("explicit virtual task '{requested}'"),
+                );
                 return self.select_for_task(
                     catalog,
                     task,
+                    effective_mode,
                     req,
                     false,
-                    format!("explicit virtual task '{requested}'"),
+                    reason,
+                    None,
                 );
             }
             if let Some(exact) = find_exact_model(catalog, requested) {
@@ -114,23 +150,28 @@ impl RouterState {
                 return Ok(RouteDecision {
                     task,
                     lane,
+                    mode: effective_mode,
                     model: exact,
                     score: 1000,
                     fallbacks: Vec::new(),
                     cache_pinned: false,
                     escalated: false,
-                    ecc_workflows: ecc_list(task),
-                    reason: format!("explicit model '{requested}'"),
+                    ecc_workflows: ecc_list(task, effective_mode),
+                    reason: prepend_reason(
+                        military_reason,
+                        format!("explicit model '{requested}'"),
+                    ),
                 });
             }
         }
 
         // 2. Cache-friendly turn-boundary pinning: keep the same model during tool continuations
-        //    so provider prompt caches are preserved.
+        //    so provider prompt caches are preserved (never stay pinned on cheap models in military mode).
         if req.is_tool_continuation
             && let Some(sid) = &req.session_id
             && let Some((pinned_task, pinned_model)) = self.get_pinned(sid)
             && !self.is_cooled_down(&pinned_model)
+            && !(effective_mode == OptimizationMode::Military && pinned_model.cost_tier <= 1)
         {
             let mut st = self.stats.lock().unwrap();
             st.cache_pinned += 1;
@@ -138,16 +179,18 @@ impl RouterState {
             st.estimated_tokens_saved += u64::from(req.estimated_context_tokens) * 3 / 4;
             drop(st);
             let lane = pinned_task.spec().default_lane;
-            let fallbacks = self.available_for_task(catalog, pinned_task, &pinned_model.id);
+            let fallbacks =
+                self.available_for_task(catalog, pinned_task, &pinned_model.id, effective_mode);
             return Ok(RouteDecision {
                 task: pinned_task,
                 lane,
+                mode: effective_mode,
                 model: pinned_model,
                 score: 0,
                 fallbacks,
                 cache_pinned: true,
                 escalated: false,
-                ecc_workflows: ecc_list(pinned_task),
+                ecc_workflows: ecc_list(pinned_task, effective_mode),
                 reason: "tool continuation pinned to active turn model for prompt cache"
                     .to_string(),
             });
@@ -176,7 +219,15 @@ impl RouterState {
             );
         }
 
-        self.select_for_task(catalog, task, req, escalated, reason)
+        self.select_for_task(
+            catalog,
+            task,
+            effective_mode,
+            req,
+            escalated,
+            reason,
+            military_reason,
+        )
     }
 
     pub fn mark_cooldown(&self, model: &DiscoveredModel, duration: Duration) {
@@ -192,15 +243,18 @@ impl RouterState {
         self.stats.lock().unwrap().clone()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn select_for_task(
         &self,
         catalog: &Catalog,
         task: TaskKind,
+        mode: OptimizationMode,
         req: &RouteRequest,
         escalated: bool,
         reason: String,
+        military_reason: Option<&str>,
     ) -> Result<RouteDecision, String> {
-        let mut ranked = rank_models_for_task_hybrid(catalog, task, Some(&self.ledger), self.mode);
+        let mut ranked = rank_models_for_task_hybrid(catalog, task, Some(&self.ledger), mode);
         if ranked.is_empty() {
             return Err(
                 "no models discovered; authenticate a provider with `amr auth key <provider>` or start Ollama"
@@ -226,7 +280,7 @@ impl RouterState {
         ordered.extend(cooling);
 
         let (chosen, score, eval_note) = ordered.remove(0);
-        if chosen.cost_tier <= 1 {
+        if mode != OptimizationMode::Military && chosen.cost_tier <= 1 {
             // Routing routine/fast tasks to an economical or local model saves ~60% frontier token cost.
             self.stats.lock().unwrap().estimated_tokens_saved +=
                 u64::from(req.estimated_context_tokens).max(256) * 3 / 5;
@@ -240,24 +294,38 @@ impl RouterState {
                 .insert(sid.clone(), (task, chosen.clone(), Instant::now()));
         }
 
+        let lane = if mode == OptimizationMode::Military && task.spec().default_lane != Lane::Vision
+        {
+            Lane::Reasoning
+        } else {
+            task.spec().default_lane
+        };
+        let full_reason = prepend_reason(
+            military_reason,
+            format!("{reason}; score={score} ({eval_note})"),
+        );
+
         Ok(RouteDecision {
             task,
-            lane: task.spec().default_lane,
+            lane,
+            mode,
             model: chosen,
             score,
             fallbacks,
             cache_pinned: false,
             escalated,
-            ecc_workflows: ecc_list(task),
-            reason: format!("{reason}; score={score} ({eval_note})"),
+            ecc_workflows: ecc_list(task, mode),
+            reason: full_reason,
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn select_from_lane(
         &self,
         catalog: &Catalog,
         task: TaskKind,
         lane: Lane,
+        mode: OptimizationMode,
         req: &RouteRequest,
         escalated: bool,
         reason: String,
@@ -300,12 +368,13 @@ impl RouterState {
         Ok(RouteDecision {
             task,
             lane,
+            mode,
             model: chosen,
             score: 0,
             fallbacks: ordered,
             cache_pinned: false,
             escalated,
-            ecc_workflows: ecc_list(task),
+            ecc_workflows: ecc_list(task, mode),
             reason,
         })
     }
@@ -338,8 +407,9 @@ impl RouterState {
         catalog: &Catalog,
         task: TaskKind,
         exclude_id: &str,
+        mode: OptimizationMode,
     ) -> Vec<DiscoveredModel> {
-        rank_models_for_task_hybrid(catalog, task, Some(&self.ledger), self.mode)
+        rank_models_for_task_hybrid(catalog, task, Some(&self.ledger), mode)
             .into_iter()
             .map(|(m, _, _)| m)
             .filter(|m| m.id != exclude_id && !self.is_cooled_down(m))
@@ -347,8 +417,22 @@ impl RouterState {
     }
 }
 
-fn ecc_list(task: TaskKind) -> Vec<String> {
-    ecc_workflows_for_task(task)
+fn is_military_model_alias(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "auto:military" | "military" | "auto:grado-militar" | "grado-militar" | "auto:militar"
+    )
+}
+
+fn prepend_reason(prefix: Option<&str>, base: String) -> String {
+    match prefix {
+        Some(p) => format!("{p}; {base}"),
+        None => base,
+    }
+}
+
+fn ecc_list(task: TaskKind, mode: OptimizationMode) -> Vec<String> {
+    ecc_workflows_for_task_and_mode(task, mode)
         .iter()
         .map(|s| (*s).to_string())
         .collect()
@@ -422,6 +506,7 @@ mod tests {
                     has_images: false,
                     prior_turn_failed: false,
                     estimated_context_tokens: 500,
+                    mode_override: None,
                 },
             )
             .unwrap();
@@ -441,6 +526,7 @@ mod tests {
                     has_images: false,
                     prior_turn_failed: false,
                     estimated_context_tokens: 1500,
+                    mode_override: None,
                 },
             )
             .unwrap();
@@ -459,6 +545,7 @@ mod tests {
                     has_images: false,
                     prior_turn_failed: false,
                     estimated_context_tokens: 500,
+                    mode_override: None,
                 },
             )
             .unwrap();
@@ -476,6 +563,7 @@ mod tests {
                     has_images: false,
                     prior_turn_failed: true,
                     estimated_context_tokens: 2000,
+                    mode_override: None,
                 },
             )
             .unwrap();
@@ -496,9 +584,102 @@ mod tests {
                     has_images: false,
                     prior_turn_failed: false,
                     estimated_context_tokens: 2000,
+                    mode_override: None,
                 },
             )
             .unwrap();
         assert_ne!(failover.model.id, escalated.model.id);
+    }
+
+    #[test]
+    fn military_grade_prioritizes_quality_over_efficiency_and_breaks_cheap_pin() {
+        let router = RouterState::default();
+        let catalog = sample_catalog();
+
+        // 1. Prompt cue "grado militar" upgrades mode, picks frontier model, lane Reasoning, and full ECC.
+        let prompted = router
+            .decide(
+                &catalog,
+                &RouteRequest {
+                    prompt: "Resume este cambio en grado militar".into(),
+                    requested_model: Some("auto".into()),
+                    session_id: Some("m1".into()),
+                    is_tool_continuation: false,
+                    has_images: false,
+                    prior_turn_failed: false,
+                    estimated_context_tokens: 500,
+                    mode_override: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(prompted.mode, OptimizationMode::Military);
+        assert_eq!(prompted.lane, Lane::Reasoning);
+        assert!(
+            matches!(prompted.model.id.as_str(), "o3" | "gemini-2.5-pro"),
+            "expected frontier model, got {}",
+            prompted.model.id
+        );
+        assert!(
+            prompted
+                .ecc_workflows
+                .contains(&"security-review".to_string())
+        );
+        assert!(prompted.ecc_workflows.contains(&"eval-harness".to_string()));
+
+        // 2. Virtual alias auto:military preserves task classification (e.g. Atlassian).
+        let aliased = router
+            .decide(
+                &catalog,
+                &RouteRequest {
+                    prompt: "Crea un ticket en Jira para el despliegue".into(),
+                    requested_model: Some("auto:military".into()),
+                    session_id: None,
+                    is_tool_continuation: false,
+                    has_images: false,
+                    prior_turn_failed: false,
+                    estimated_context_tokens: 500,
+                    mode_override: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(aliased.mode, OptimizationMode::Military);
+        assert_eq!(aliased.task, TaskKind::Atlassian);
+
+        // 3. Cheap pin on gpt-5-mini is broken when military grade is active.
+        let cheap = router
+            .decide(
+                &catalog,
+                &RouteRequest {
+                    prompt: "Format date".into(),
+                    requested_model: Some("auto".into()),
+                    session_id: Some("pin-sess".into()),
+                    is_tool_continuation: false,
+                    has_images: false,
+                    prior_turn_failed: false,
+                    estimated_context_tokens: 300,
+                    mode_override: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(cheap.model.id, "gpt-5-mini");
+
+        let broken = router
+            .decide(
+                &catalog,
+                &RouteRequest {
+                    prompt: "tool_result: continue".into(),
+                    requested_model: Some("auto".into()),
+                    session_id: Some("pin-sess".into()),
+                    is_tool_continuation: true,
+                    has_images: false,
+                    prior_turn_failed: false,
+                    estimated_context_tokens: 800,
+                    mode_override: Some(OptimizationMode::Military),
+                },
+            )
+            .unwrap();
+        assert!(!broken.cache_pinned);
+        assert_eq!(broken.mode, OptimizationMode::Military);
+        assert_ne!(broken.model.id, "gpt-5-mini");
     }
 }

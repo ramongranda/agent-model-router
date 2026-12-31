@@ -16,6 +16,7 @@ pub enum OptimizationMode {
     #[default]
     Balanced,
     Quality,
+    Military,
 }
 
 impl OptimizationMode {
@@ -24,6 +25,8 @@ impl OptimizationMode {
             "economy" | "ahorro" | "cost" | "cheap" => Some(Self::Economy),
             "balanced" | "equilibrado" | "default" => Some(Self::Balanced),
             "quality" | "calidad" | "best" => Some(Self::Quality),
+            "military" | "grado-militar" | "grado_militar" | "grado militar" | "militar"
+            | "military-grade" | "military_grade" | "military grade" => Some(Self::Military),
             _ => None,
         }
     }
@@ -33,7 +36,28 @@ impl OptimizationMode {
             Self::Economy => "economy",
             Self::Balanced => "balanced",
             Self::Quality => "quality",
+            Self::Military => "military",
         }
+    }
+}
+
+/// Detects explicit military-grade quality requests inside prompt text.
+pub fn detect_prompt_mode(prompt: &str) -> Option<OptimizationMode> {
+    let lower = prompt.to_ascii_lowercase();
+    const MILITARY_CUES: &[&str] = &[
+        "grado militar",
+        "modo militar",
+        "nivel militar",
+        "military grade",
+        "military-grade",
+        "military mode",
+        "máxima calidad sin importar coste",
+        "maxima calidad sin importar coste",
+    ];
+    if MILITARY_CUES.iter().any(|c| lower.contains(*c)) {
+        Some(OptimizationMode::Military)
+    } else {
+        None
     }
 }
 
@@ -60,6 +84,33 @@ pub fn ecc_workflows_for_task(task: TaskKind) -> &'static [&'static str] {
     }
 }
 
+/// Escalates ECC verification workflows when military-grade mode is active.
+pub fn ecc_workflows_for_task_and_mode(
+    task: TaskKind,
+    mode: OptimizationMode,
+) -> &'static [&'static str] {
+    if mode == OptimizationMode::Military {
+        match task {
+            TaskKind::Coding | TaskKind::Debugging | TaskKind::Testing => &[
+                "eval-harness",
+                "rust-patterns",
+                "rust-testing",
+                "security-review",
+                "ai-regression-testing",
+                "verification-loop",
+            ],
+            _ => &[
+                "eval-harness",
+                "security-review",
+                "ai-regression-testing",
+                "verification-loop",
+            ],
+        }
+    } else {
+        ecc_workflows_for_task(task)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchmarkResult {
     pub provider: String,
@@ -79,6 +130,17 @@ pub async fn benchmark_unscored_models(
     ledger: &OutcomeLedger,
     force: bool,
 ) -> Vec<BenchmarkResult> {
+    benchmark_unscored_models_with_limit(providers, catalog, ledger, force, 6).await
+}
+
+/// Same deterministic micro-benchmark with an explicit per-run model probe cap.
+pub async fn benchmark_unscored_models_with_limit(
+    providers: &[ResolvedProvider],
+    catalog: &Catalog,
+    ledger: &OutcomeLedger,
+    force: bool,
+    max_probes: usize,
+) -> Vec<BenchmarkResult> {
     let provider_map: HashMap<ProviderId, &ResolvedProvider> =
         providers.iter().map(|p| (p.spec.id, p)).collect();
     let client = Client::builder()
@@ -91,7 +153,7 @@ pub async fn benchmark_unscored_models(
     let mut results = Vec::new();
     let mut probed = 0usize;
     for model in &catalog.models {
-        if probed >= 6 {
+        if probed >= max_probes {
             break;
         }
         let slug = model.provider.spec().slug;
@@ -280,6 +342,37 @@ mod tests {
                 !wf.is_empty(),
                 "task {} must have an automatic ECC workflow",
                 spec.slug
+            );
+        }
+    }
+
+    #[test]
+    fn military_mode_parsing_prompt_detection_and_ecc_workflows() {
+        assert_eq!(
+            OptimizationMode::from_str_opt("grado-militar"),
+            Some(OptimizationMode::Military)
+        );
+        assert_eq!(
+            OptimizationMode::from_str_opt("military-grade"),
+            Some(OptimizationMode::Military)
+        );
+        assert_eq!(OptimizationMode::Military.slug(), "military");
+        assert_eq!(
+            detect_prompt_mode("Haz esto en grado militar"),
+            Some(OptimizationMode::Military)
+        );
+        assert_eq!(detect_prompt_mode("Format this date"), None);
+
+        let wf = ecc_workflows_for_task_and_mode(TaskKind::Quick, OptimizationMode::Military);
+        for required in [
+            "eval-harness",
+            "security-review",
+            "ai-regression-testing",
+            "verification-loop",
+        ] {
+            assert!(
+                wf.contains(&required),
+                "military ECC workflow missing {required}"
             );
         }
     }

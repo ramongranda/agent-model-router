@@ -1,5 +1,5 @@
 use agent_model_router::auth;
-use agent_model_router::benchmark::{OptimizationMode, benchmark_unscored_models};
+use agent_model_router::benchmark::{OptimizationMode, benchmark_unscored_models_with_limit};
 use agent_model_router::connect;
 use agent_model_router::discovery::discover_all;
 use agent_model_router::ecosystem::{build_report_hybrid, write_studio_report};
@@ -40,7 +40,7 @@ enum Command {
         /// Optional single task slug (e.g. coding, testing, documentation, translation, device_control, atlassian, project_management)
         #[arg(long)]
         task: Option<String>,
-        /// Quality-vs-cost preset: economy, balanced (default), quality
+        /// Quality-vs-cost preset: economy, balanced (default), quality, or military (grado-militar)
         #[arg(long, default_value = "balanced")]
         mode: String,
         /// Force fresh deterministic micro-benchmark even for models already in outcomes.json
@@ -66,7 +66,7 @@ enum Command {
         prompt: String,
         #[arg(long)]
         model: Option<String>,
-        /// Quality-vs-cost preset: economy, balanced (default), quality
+        /// Quality-vs-cost preset: economy, balanced (default), quality, or military (grado-militar)
         #[arg(long, default_value = "balanced")]
         mode: String,
         #[arg(long)]
@@ -80,7 +80,7 @@ enum Command {
     Serve {
         #[arg(long, default_value_t = 8787)]
         port: u16,
-        /// Quality-vs-cost preset: economy, balanced (default), quality
+        /// Quality-vs-cost preset: economy, balanced (default), quality, or military (grado-militar)
         #[arg(long, default_value = "balanced")]
         mode: String,
         /// Skip automatic micro-benchmarking of newly discovered unscored models on startup
@@ -99,11 +99,13 @@ enum Command {
         /// Bound repository path passed to `amk --repo`
         #[arg(long, default_value = ".")]
         repo: PathBuf,
+        /// Quality-vs-cost preset: economy, balanced (default), quality, or military (grado-militar)
         #[arg(long, default_value = "balanced")]
         mode: String,
     },
     /// Run health checks and publish sanitized telemetry for Agent Memory Studio
     Doctor {
+        /// Quality-vs-cost preset: economy, balanced (default), quality, or military (grado-militar)
         #[arg(long, default_value = "balanced")]
         mode: String,
         #[arg(long)]
@@ -126,8 +128,11 @@ enum AuthCommand {
 }
 
 fn parse_mode(raw: &str) -> Result<OptimizationMode, String> {
-    OptimizationMode::from_str_opt(raw)
-        .ok_or_else(|| format!("unknown mode '{raw}'; choose economy, balanced, or quality"))
+    OptimizationMode::from_str_opt(raw).ok_or_else(|| {
+        format!(
+            "unknown mode '{raw}'; choose economy, balanced, quality, or military (grado-militar)"
+        )
+    })
 }
 
 #[tokio::main]
@@ -232,7 +237,19 @@ async fn run_evaluate(
     // Hybrid model is ALWAYS ON by default: automatically micro-benchmarks newly discovered
     // unscored models (or all when --benchmark is explicitly set), cached in outcomes.json.
     if !no_benchmark && !catalog.models.is_empty() {
-        let _ = benchmark_unscored_models(&providers, &catalog, &ledger, force_benchmark).await;
+        let probe_limit = if mode == OptimizationMode::Military {
+            12
+        } else {
+            6
+        };
+        let _ = benchmark_unscored_models_with_limit(
+            &providers,
+            &catalog,
+            &ledger,
+            force_benchmark,
+            probe_limit,
+        )
+        .await;
     }
 
     let matrix = evaluate_catalog_hybrid(&catalog, filter, Some(&ledger), mode);
@@ -338,6 +355,7 @@ async fn run_route(
             has_images: images,
             prior_turn_failed: prior_failed,
             estimated_context_tokens: 1024,
+            mode_override: None,
         },
     )?;
 
@@ -348,9 +366,10 @@ async fn run_route(
         );
     } else {
         println!(
-            "task={} lane={:?} provider={} model={} score={} ecc={} escalated={} reason={}",
+            "task={} lane={:?} mode={} provider={} model={} score={} ecc={} escalated={} reason={}",
             decision.task.spec().slug,
             decision.lane,
+            decision.mode.slug(),
             decision.model.provider.spec().slug,
             decision.model.id,
             decision.score,
@@ -368,7 +387,14 @@ async fn run_serve(port: u16, mode_raw: &str, no_benchmark: bool) -> Result<(), 
     let catalog = discover_all(&providers).await;
     let ledger = OutcomeLedger::load_default();
     if !no_benchmark && !catalog.models.is_empty() {
-        let _ = benchmark_unscored_models(&providers, &catalog, &ledger, false).await;
+        let probe_limit = if mode == OptimizationMode::Military {
+            12
+        } else {
+            6
+        };
+        let _ =
+            benchmark_unscored_models_with_limit(&providers, &catalog, &ledger, false, probe_limit)
+                .await;
     }
     let state = ProxyState::with_router(
         providers,

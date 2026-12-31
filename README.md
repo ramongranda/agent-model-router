@@ -80,6 +80,7 @@ amr doctor --json --publish
 | `auto:research` | Research & Long-Context | Codebase surveys, library comparisons, large docs |
 | `auto:vision_ui` | Vision, UI & Diagrams | Screenshots, mockups, visual diffs, OCR |
 | `auto:quick` | Quick & Routine | Short Q&A, commit messages, formatting, one-liners |
+| `auto:military` | Military-Grade (`military` / `"grado militar"`) | Overrides cost/latency optimization to pick the strongest frontier model, break cheap-model pins, allow extra failovers, and attach expanded ECC verification workflows (also triggered via `x-amr-mode: military`, `--mode military`, or prompt text such as `"grado militar"` / `"military grade"`) |
 
 ## Client compatibility notes
 

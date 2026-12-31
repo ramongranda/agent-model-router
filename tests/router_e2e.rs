@@ -192,3 +192,70 @@ async fn end_to_end_discovery_routing_failover_and_studio_report() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn military_grade_selects_frontier_model_and_full_ecc_over_fast_model() {
+    let upstream_url = start_mock_openai(None).await;
+    let provider = ResolvedProvider {
+        spec: ProviderId::OpenAi.spec().clone(),
+        base_url: upstream_url,
+        auth_mode: AuthMode::Env,
+        secret: Some(Zeroizing::new("sk-test-token".to_string())),
+    };
+
+    let catalog: Catalog = discover_all(std::slice::from_ref(&provider)).await;
+    let proxy_state = ProxyState::new(vec![provider], catalog);
+    let (proxy_url, handle) = serve(0, proxy_state).await.unwrap();
+    let client = Client::new();
+
+    // 1. Prompt cue ("en grado militar") with model: "auto" escalates a routine prompt to o3.
+    let prompt_resp = client
+        .post(format!("{proxy_url}/v1/chat/completions"))
+        .json(&json!({
+            "model": "auto",
+            "messages": [{"role": "user", "content": "Format this date en grado militar"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prompt_resp.status(), StatusCode::OK);
+    assert_eq!(prompt_resp.headers()["x-amr-mode"], "military");
+    assert_eq!(prompt_resp.headers()["x-amr-model"], "o3");
+    assert_eq!(prompt_resp.headers()["x-amr-lane"], "reasoning");
+    let ecc = prompt_resp.headers()["x-amr-ecc-workflow"]
+        .to_str()
+        .unwrap();
+    assert!(ecc.contains("security-review"));
+    assert!(ecc.contains("eval-harness"));
+
+    // 2. Virtual alias auto:military forces military mode on a routine prompt.
+    let alias_resp = client
+        .post(format!("{proxy_url}/v1/chat/completions"))
+        .json(&json!({
+            "model": "auto:military",
+            "messages": [{"role": "user", "content": "Format this date"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alias_resp.status(), StatusCode::OK);
+    assert_eq!(alias_resp.headers()["x-amr-mode"], "military");
+    assert_eq!(alias_resp.headers()["x-amr-model"], "o3");
+
+    // 3. Explicit x-amr-mode: military header forces military mode on a routine prompt.
+    let header_resp = client
+        .post(format!("{proxy_url}/v1/chat/completions"))
+        .header("x-amr-mode", "military")
+        .json(&json!({
+            "model": "auto",
+            "messages": [{"role": "user", "content": "Format this date"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(header_resp.status(), StatusCode::OK);
+    assert_eq!(header_resp.headers()["x-amr-mode"], "military");
+    assert_eq!(header_resp.headers()["x-amr-model"], "o3");
+
+    handle.abort();
+}

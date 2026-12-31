@@ -95,6 +95,23 @@ impl OutcomeLedger {
     /// Returns a bounded empirical score adjustment (`-120..=+60`) based on
     /// observed reliability and latency for `(provider, model_id, task)`.
     pub fn adjustment(&self, provider: &str, model_id: &str, task: TaskKind) -> i32 {
+        self.adjustment_for_mode(
+            provider,
+            model_id,
+            task,
+            crate::benchmark::OptimizationMode::Balanced,
+        )
+    }
+
+    /// Mode-aware empirical score adjustment. In `Military` mode latency is never
+    /// penalized and failover penalties are stricter to favor reliable frontier models.
+    pub fn adjustment_for_mode(
+        &self,
+        provider: &str,
+        model_id: &str,
+        task: TaskKind,
+        mode: crate::benchmark::OptimizationMode,
+    ) -> i32 {
         let key = outcome_key(provider, model_id, task);
         let map = self.entries.lock().unwrap();
         let Some(entry) = map.get(&key) else {
@@ -106,13 +123,22 @@ impl OutcomeLedger {
         }
         let success_rate = (entry.successes as f64) / (total as f64);
         let reliability_bonus = ((success_rate - 0.7) * 180.0).round() as i32;
-        let failover_penalty = (entry.failovers.min(4) * 15) as i32;
-        let speed_bonus = match entry.avg_latency_ms {
-            0 => 0,
-            1..=400 => 15,
-            401..=1200 => 5,
-            1201..=3000 => 0,
-            _ => -15,
+        let is_military = mode == crate::benchmark::OptimizationMode::Military;
+        let failover_penalty = if is_military {
+            (entry.failovers.min(4) * 20) as i32
+        } else {
+            (entry.failovers.min(4) * 15) as i32
+        };
+        let speed_bonus = if is_military {
+            0
+        } else {
+            match entry.avg_latency_ms {
+                0 => 0,
+                1..=400 => 15,
+                401..=1200 => 5,
+                1201..=3000 => 0,
+                _ => -15,
+            }
         };
         (reliability_bonus - failover_penalty + speed_bonus).clamp(-120, 60)
     }
@@ -276,6 +302,30 @@ mod tests {
         assert_eq!(
             reloaded.adjustment("openai", "o3", TaskKind::Translation),
             bad
+        );
+    }
+
+    #[test]
+    fn military_mode_ignores_latency_penalty() {
+        let ledger = OutcomeLedger::in_memory();
+        ledger.record_success("openai", "o3", TaskKind::Architecture, 4000);
+        ledger.record_success("openai", "o3", TaskKind::Architecture, 4000);
+
+        let balanced = ledger.adjustment_for_mode(
+            "openai",
+            "o3",
+            TaskKind::Architecture,
+            crate::benchmark::OptimizationMode::Balanced,
+        );
+        let military = ledger.adjustment_for_mode(
+            "openai",
+            "o3",
+            TaskKind::Architecture,
+            crate::benchmark::OptimizationMode::Military,
+        );
+        assert!(
+            military > balanced,
+            "expected military ({military}) > balanced ({balanced}) for slow reliable model"
         );
     }
 }

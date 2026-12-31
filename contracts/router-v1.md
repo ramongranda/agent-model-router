@@ -15,8 +15,11 @@ This contract defines the sanitized, metadata-only JSON written by `agent-model-
 | `updated_at` | integer (Unix seconds) | UTC timestamp when the snapshot was written. |
 | `listen_url` | string or null | Loopback URL when `amr serve` is running, else `null`. |
 | `ok` | boolean | `true` when at least one provider is healthy and no check has status `"error"`. |
+| `mode` | `"economy" \| "balanced" \| "quality" \| "military"` (optional) | Active optimization mode used to evaluate task assignments. `military` prioritizes maximum quality and full ECC verification over cost or latency. |
+| `hybrid_ecc` | boolean (optional) | `true` when the always-on hybrid ECC workflow + deterministic Rust benchmark evaluator is enabled. |
+| `amk_memory_connected` | boolean (optional) | `true` when Agent Memory Kit (`amk`) is detected for empirical memory sync. |
 | `checks` | array of `{name, status, detail}` | Compatible with Studio's `devops.json` aggregation (`status` in `ok`, `error`, `skip`). |
 | `providers` | array of `{id, auth_mode, healthy, model_count}` | Connected providers and discovered model counts. |
 | `lanes` | object `{fast, balanced, reasoning, vision}` | Currently selected primary model ID per lane (or `null`). |
 | `tasks` | object `{<task_slug>: "provider/model" \| null}` | Best evaluated model across all connected providers for each of the 16 task categories (`coding`, `testing`, `documentation`, `translation`, `device_control`, `atlassian`, `project_management`, etc.). |
-| `stats` | object `{requests, cache_pinned, escalations, failovers}` | Session aggregate routing counters. |
+| `stats` | object `{requests, cache_pinned, escalations, failovers, estimated_tokens_saved}` | Session aggregate routing counters including estimated tokens saved by routing away from reasoning models on routine turns. |

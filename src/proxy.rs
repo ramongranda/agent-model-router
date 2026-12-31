@@ -1,3 +1,4 @@
+use crate::benchmark::OptimizationMode;
 use crate::discovery::{Catalog, Lane};
 use crate::providers::{ProviderId, ResolvedProvider, WireProtocol};
 use crate::router::{RouteRequest, RouterState};
@@ -92,6 +93,12 @@ async fn list_models(State(state): State<ProxyState>) -> Json<Value> {
         json!({"id": "auto:balanced", "object": "model", "owned_by": "agent-model-router"}),
         json!({"id": "auto:reasoning", "object": "model", "owned_by": "agent-model-router"}),
         json!({"id": "auto:vision", "object": "model", "owned_by": "agent-model-router"}),
+        json!({
+            "id": "auto:military",
+            "object": "model",
+            "owned_by": "agent-model-router",
+            "description": "Military-grade mode: prioritizes maximum quality and full ECC verification over cost or latency"
+        }),
     ];
     for t in ALL_TASKS {
         data.push(json!({
@@ -139,6 +146,8 @@ async fn responses_api(
         has_images: payload.to_string().contains("input_image"),
         prior_turn_failed: header_bool(&headers, "x-amr-prior-failed"),
         estimated_context_tokens: estimate_tokens(&payload),
+        mode_override: header_str(&headers, "x-amr-mode")
+            .and_then(|v| OptimizationMode::from_str_opt(&v)),
     };
     dispatch_with_failover(&state, req, payload, UpstreamFormat::OpenAiResponses).await
 }
@@ -170,6 +179,8 @@ async fn gemini_generate(
         has_images: payload.to_string().contains("inlineData"),
         prior_turn_failed: header_bool(&headers, "x-amr-prior-failed"),
         estimated_context_tokens: estimate_tokens(&payload),
+        mode_override: header_str(&headers, "x-amr-mode")
+            .and_then(|v| OptimizationMode::from_str_opt(&v)),
     };
     dispatch_with_failover(&state, req, payload, UpstreamFormat::GeminiGenerate).await
 }
@@ -203,8 +214,13 @@ async fn dispatch_with_failover(
     };
 
     let wants_stream = original_payload["stream"].as_bool().unwrap_or(false);
+    let extra_fallbacks = if decision.mode == OptimizationMode::Military {
+        3
+    } else {
+        2
+    };
     let mut attempts = vec![decision.model.clone()];
-    attempts.extend(decision.fallbacks.into_iter().take(2));
+    attempts.extend(decision.fallbacks.into_iter().take(extra_fallbacks));
 
     let mut last_error = "all upstream candidates failed".to_string();
     for candidate in attempts {
@@ -252,6 +268,7 @@ async fn dispatch_with_failover(
                         &candidate.id,
                         decision.task,
                         decision.lane,
+                        decision.mode,
                         decision.cache_pinned,
                     );
                     return out;
@@ -266,6 +283,7 @@ async fn dispatch_with_failover(
                     &candidate.id,
                     decision.task,
                     decision.lane,
+                    decision.mode,
                     decision.cache_pinned,
                 );
             }
@@ -304,6 +322,7 @@ async fn dispatch_with_failover(
                     &candidate.id,
                     decision.task,
                     decision.lane,
+                    decision.mode,
                     decision.cache_pinned,
                 );
             }
@@ -452,22 +471,25 @@ fn openai_to_gemini_payload(payload: &Value) -> Value {
     json!({"contents": contents})
 }
 
+#[allow(clippy::too_many_arguments)]
 fn attach_routing_headers(
     headers: &mut HeaderMap,
     provider: &str,
     model: &str,
     task: TaskKind,
     lane: Lane,
+    mode: OptimizationMode,
     cache_pinned: bool,
 ) {
     insert_header(headers, "x-amr-provider", provider);
     insert_header(headers, "x-amr-model", model);
     insert_header(headers, "x-amr-task", task.spec().slug);
     insert_header(headers, "x-amr-lane", &format!("{lane:?}").to_lowercase());
+    insert_header(headers, "x-amr-mode", mode.slug());
     insert_header(
         headers,
         "x-amr-ecc-workflow",
-        &crate::benchmark::ecc_workflows_for_task(task).join(","),
+        &crate::benchmark::ecc_workflows_for_task_and_mode(task, mode).join(","),
     );
     insert_header(
         headers,
@@ -476,6 +498,7 @@ fn attach_routing_headers(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_routed_response(
     status: StatusCode,
     body: Value,
@@ -483,6 +506,7 @@ fn build_routed_response(
     model: &str,
     task: TaskKind,
     lane: Lane,
+    mode: OptimizationMode,
     cache_pinned: bool,
 ) -> Response {
     let mut resp = (status, Json(body)).into_response();
@@ -492,6 +516,7 @@ fn build_routed_response(
         model,
         task,
         lane,
+        mode,
         cache_pinned,
     );
     resp
@@ -530,6 +555,8 @@ fn extract_openai_chat_request(payload: &Value, headers: &HeaderMap) -> RouteReq
         has_images: raw.contains("image_url") || raw.contains("image/"),
         prior_turn_failed: header_bool(headers, "x-amr-prior-failed"),
         estimated_context_tokens: estimate_tokens(payload),
+        mode_override: header_str(headers, "x-amr-mode")
+            .and_then(|v| OptimizationMode::from_str_opt(&v)),
     }
 }
 
