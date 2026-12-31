@@ -1,8 +1,10 @@
 use crate::discovery::{Catalog, Lane};
 use crate::router::RoutingStats;
+use crate::tasks::evaluate_catalog;
 use crate::vault::{AuthMode, VaultEntry};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -37,10 +39,39 @@ pub struct RouterReport {
     pub updated_at: i64,
     pub listen_url: Option<String>,
     pub ok: bool,
+    pub amk_memory_connected: bool,
     pub checks: Vec<Check>,
     pub providers: Vec<ProviderSummary>,
     pub lanes: LaneSummary,
+    pub tasks: BTreeMap<String, Option<String>>,
     pub stats: RoutingStats,
+}
+
+pub fn detect_local_clients() -> Vec<String> {
+    let candidates = [
+        "amk", "codex", "copilot", "gemini", "opencode", "claude", "ollama",
+    ];
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let dirs: Vec<_> = std::env::split_paths(&path_var).collect();
+    let mut found = Vec::new();
+    for bin in candidates {
+        let present = dirs.iter().any(|dir| {
+            let base = dir.join(bin).is_file();
+            #[cfg(windows)]
+            {
+                base || dir.join(format!("{bin}.exe")).is_file()
+                    || dir.join(format!("{bin}.cmd")).is_file()
+            }
+            #[cfg(not(windows))]
+            {
+                base
+            }
+        });
+        if present {
+            found.push(bin.to_string());
+        }
+    }
+    found
 }
 
 pub fn build_report(
@@ -63,6 +94,16 @@ pub fn build_report(
                 detail,
             }),
         }
+        let detected = detect_local_clients();
+        checks.push(Check {
+            name: "Clients".to_string(),
+            status: if detected.is_empty() { "skip" } else { "ok" }.to_string(),
+            detail: if detected.is_empty() {
+                "no local agent CLIs detected on PATH".to_string()
+            } else {
+                format!("detected on PATH: {}", detected.join(", "))
+            },
+        });
     }
 
     let mut healthy_providers = 0usize;
@@ -91,12 +132,22 @@ pub fn build_report(
         });
     }
 
+    let matrix = evaluate_catalog(catalog, None);
+    let tasks: BTreeMap<String, Option<String>> = matrix
+        .tasks
+        .into_iter()
+        .map(|t| (t.slug, t.best.map(|b| b.full_id)))
+        .collect();
+
+    let detected_clients = detect_local_clients();
+    let amk_memory_connected = detected_clients.iter().any(|c| c == "amk");
     let has_error = checks.iter().any(|c| c.status == "error");
     RouterReport {
         schema: "agent.router.v1".to_string(),
         updated_at: Utc::now().timestamp(),
         listen_url,
         ok: healthy_providers > 0 && !has_error,
+        amk_memory_connected,
         checks,
         providers,
         lanes: LaneSummary {
@@ -105,6 +156,7 @@ pub fn build_report(
             reasoning: catalog.primary_for_lane(Lane::Reasoning),
             vision: catalog.primary_for_lane(Lane::Vision),
         },
+        tasks,
         stats,
     }
 }

@@ -5,6 +5,7 @@ use agent_model_router::ecosystem::{build_report, write_studio_report};
 use agent_model_router::providers::resolve_all;
 use agent_model_router::proxy::{ProxyState, serve};
 use agent_model_router::router::{RouteRequest, RouterState, RoutingStats};
+use agent_model_router::tasks::{ALL_TASKS, TaskKind, evaluate_catalog};
 use clap::{Parser, Subcommand};
 use std::process::ExitCode;
 
@@ -28,6 +29,19 @@ enum Command {
     },
     /// Auto-discover models from all authenticated providers and local runtimes
     Discover {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Evaluate every discovered model across all connected providers for each task type
+    Evaluate {
+        /// Optional single task slug (e.g. coding, testing, documentation, translation, device_control, atlassian, project_management)
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List all supported task categories and their virtual `auto:<task>` aliases
+    Tasks {
         #[arg(long)]
         json: bool,
     },
@@ -91,6 +105,8 @@ async fn main() -> ExitCode {
             AuthCommand::Remove { provider } => auth::remove_credential(&provider),
         },
         Command::Discover { json } => run_discover(json).await,
+        Command::Evaluate { task, json } => run_evaluate(task, json).await,
+        Command::Tasks { json } => run_tasks(json),
         Command::Route {
             prompt,
             model,
@@ -116,6 +132,71 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn run_tasks(as_json: bool) -> Result<(), String> {
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(ALL_TASKS).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    println!("{:<20} {:<12} DESCRIPTION", "VIRTUAL MODEL", "LANE");
+    for t in ALL_TASKS {
+        println!(
+            "{:<20} {:<12} {}",
+            format!("auto:{}", t.slug),
+            format!("{:?}", t.default_lane).to_lowercase(),
+            t.description
+        );
+    }
+    Ok(())
+}
+
+async fn run_evaluate(task_filter: Option<String>, as_json: bool) -> Result<(), String> {
+    let filter = match task_filter {
+        Some(raw) => Some(TaskKind::from_slug(&raw).ok_or_else(|| {
+            format!("unknown task '{raw}'; run `amr tasks` to list supported task slugs")
+        })?),
+        None => None,
+    };
+    let providers = resolve_all(true);
+    let catalog = discover_all(&providers).await;
+    let matrix = evaluate_catalog(&catalog, filter);
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&matrix).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    println!(
+        "Evaluated {} discovered model(s) across {}/{} healthy provider(s):\n",
+        matrix.total_models, matrix.healthy_providers, matrix.total_providers
+    );
+    println!(
+        "{:<20} {:<30} {:<7} RUNNER-UP",
+        "TASK", "BEST MODEL", "SCORE"
+    );
+    for eval in &matrix.tasks {
+        let (best_name, score) = match &eval.best {
+            Some(b) => (b.full_id.as_str(), b.score.to_string()),
+            None => ("(none)", "-".to_string()),
+        };
+        let runner = eval
+            .runners_up
+            .first()
+            .map(|r| format!("{} ({})", r.full_id, r.score))
+            .unwrap_or_else(|| "-".to_string());
+        println!(
+            "{:<20} {:<30} {:<7} {}",
+            eval.slug, best_name, score, runner
+        );
+    }
+    Ok(())
 }
 
 async fn run_discover(as_json: bool) -> Result<(), String> {
@@ -179,10 +260,12 @@ async fn run_route(
         );
     } else {
         println!(
-            "lane={:?} provider={} model={} escalated={} reason={}",
+            "task={} lane={:?} provider={} model={} score={} escalated={} reason={}",
+            decision.task.spec().slug,
             decision.lane,
             decision.model.provider.spec().slug,
             decision.model.id,
+            decision.score,
             decision.escalated,
             decision.reason
         );

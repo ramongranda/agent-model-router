@@ -36,21 +36,50 @@ amr auth login github        # GitHub Device Flow (browser login for Copilot / G
 # 2. Auto-discover models across all connected providers and local runtimes
 amr discover
 
-# 3. Preview how a prompt will be routed (zero network calls if cached / offline)
-amr route "Fix this Rust borrow-checker error across 4 modules and redesign the trait boundary"
+# 3. Evaluate ALL discovered models across ALL connected providers for every task type
+amr evaluate
+amr evaluate --task atlassian
+amr tasks
 
-# 4. Start the local zero-config router on loopback
+# 4. Preview how a prompt will be classified and routed across all discovered models
+amr route "Fix this Rust borrow-checker error across 4 modules and redesign the trait boundary"
+amr route "Crea un ticket en Jira con el diagnóstico y actualiza Confluence"
+
+# 5. Start the local zero-config router on loopback
 amr serve --port 8787
 
-# 5. Inspect client connection snippets (Codex, OpenCode, Gemini CLI, Copilot)
+# 6. Inspect client connection snippets (Codex, OpenCode, Gemini CLI, Copilot)
 amr connect codex --url http://127.0.0.1:8787
 amr connect opencode --url http://127.0.0.1:8787
 amr connect gemini --url http://127.0.0.1:8787
 amr connect copilot --url http://127.0.0.1:8787
 
-# 6. Check health and publish Studio telemetry (~/.agent-memory-studio/router.json)
-amr doctor --json
+# 7. Check health and publish Studio telemetry (~/.agent-memory-studio/router.json)
+amr doctor --json --publish
 ```
+
+## Evaluated task categories (`amr tasks` / `auto:<task>`)
+
+`amr` evaluates **every discovered model across every connected provider** using an 8-dimensional capability profile (`coding`, `reasoning`, `writing`, `translation`, `tools`, `vision`, `context`, `speed`) plus live provider probe latency, selecting the strongest fit for each task:
+
+| Virtual model | Domain | Examples |
+| --- | --- | --- |
+| `auto:architecture` | Architecture & System Design | RFCs, module boundaries, migrations, concurrency models |
+| `auto:coding` | Software Development | Feature implementation, refactoring, APIs |
+| `auto:debugging` | Debugging & Root Cause | Stack traces, deadlocks, race conditions, compiler errors |
+| `auto:code_review` | Code Review & PR Analysis | Diff reviews, regressions, maintainability |
+| `auto:security` | Security & Audits | Threat models, vulnerabilities, permissions, secret hygiene |
+| `auto:database_sql` | Databases & SQL | Schemas, migrations, query tuning, indexing |
+| `auto:devops_ci` | DevOps, CI/CD & Observability | Jenkins, GitHub Actions, SonarQube, Docker, Kubernetes |
+| `auto:testing` | Testing & QA Automation | Unit/integration/E2E tests, mocks, fixtures, JUnit/Playwright |
+| `auto:device_control` | Device & Desktop Control | UI automation, AT-SPI/UIA, SkyVektor desktop/mobile control |
+| `auto:documentation` | Technical Documentation | READMEs, ADRs, API docs, runbooks, Mermaid diagrams |
+| `auto:translation` | Translation & Localization | Technical EN/ES/multilingual translation, i18n |
+| `auto:atlassian` | Atlassian Suite | Jira tickets/JQL/incidents, Confluence CQL/pages/runbooks |
+| `auto:project_management` | Project Management & Planning | Roadmaps, milestones, sprints, prioritization, reports |
+| `auto:research` | Research & Long-Context | Codebase surveys, library comparisons, large docs |
+| `auto:vision_ui` | Vision, UI & Diagrams | Screenshots, mockups, visual diffs, OCR |
+| `auto:quick` | Quick & Routine | Short Q&A, commit messages, formatting, one-liners |
 
 ## Client compatibility notes
 

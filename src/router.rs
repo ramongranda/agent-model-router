@@ -1,4 +1,5 @@
 use crate::discovery::{Catalog, DiscoveredModel, Lane};
+use crate::tasks::{TaskKind, classify_task, rank_models_for_task};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -17,8 +18,10 @@ pub struct RouteRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteDecision {
+    pub task: TaskKind,
     pub lane: Lane,
     pub model: DiscoveredModel,
+    pub score: i32,
     pub fallbacks: Vec<DiscoveredModel>,
     pub cache_pinned: bool,
     pub escalated: bool,
@@ -31,10 +34,11 @@ pub struct RoutingStats {
     pub cache_pinned: u64,
     pub escalations: u64,
     pub failovers: u64,
+    pub estimated_tokens_saved: u64,
 }
 
 pub struct RouterState {
-    session_pins: Mutex<HashMap<String, (DiscoveredModel, Instant)>>,
+    session_pins: Mutex<HashMap<String, (TaskKind, DiscoveredModel, Instant)>>,
     cooldowns: Mutex<HashMap<String, Instant>>,
     stats: Mutex<RoutingStats>,
 }
@@ -55,24 +59,39 @@ impl RouterState {
         stats.requests += 1;
         drop(stats);
 
-        // 1. Honor explicit virtual lane overrides (e.g. "auto:reasoning") or explicit model IDs.
+        // 1. Honor explicit virtual task overrides (e.g. "auto:atlassian", "auto:testing"),
+        //    virtual lane overrides ("auto:reasoning"), or exact model IDs.
         if let Some(requested) = req.requested_model.as_deref()
             && !requested.eq_ignore_ascii_case("auto")
             && !requested.trim().is_empty()
         {
             if let Some(lane) = parse_virtual_lane(requested) {
+                let task = default_task_for_lane(lane);
                 return self.select_from_lane(
                     catalog,
+                    task,
                     lane,
                     req,
                     false,
                     format!("explicit virtual lane '{requested}'"),
                 );
             }
+            if let Some(task) = TaskKind::from_slug(requested) {
+                return self.select_for_task(
+                    catalog,
+                    task,
+                    req,
+                    false,
+                    format!("explicit virtual task '{requested}'"),
+                );
+            }
             if let Some(exact) = find_exact_model(catalog, requested) {
+                let lane = exact.lanes.first().copied().unwrap_or(Lane::Balanced);
                 return Ok(RouteDecision {
-                    lane: exact.lanes.first().copied().unwrap_or(Lane::Balanced),
+                    task: default_task_for_lane(lane),
+                    lane,
                     model: exact,
+                    score: 1000,
                     fallbacks: Vec::new(),
                     cache_pinned: false,
                     escalated: false,
@@ -85,15 +104,21 @@ impl RouterState {
         //    so provider prompt caches are preserved.
         if req.is_tool_continuation
             && let Some(sid) = &req.session_id
-            && let Some(pinned) = self.get_pinned(sid)
-            && !self.is_cooled_down(&pinned)
+            && let Some((pinned_task, pinned_model)) = self.get_pinned(sid)
+            && !self.is_cooled_down(&pinned_model)
         {
-            self.stats.lock().unwrap().cache_pinned += 1;
-            let lane = pinned.lanes.first().copied().unwrap_or(Lane::Balanced);
-            let fallbacks = self.available_candidates(catalog, lane, &pinned.id);
+            let mut st = self.stats.lock().unwrap();
+            st.cache_pinned += 1;
+            // Preserving the provider prompt cache avoids re-tokenizing ~75% of the active context.
+            st.estimated_tokens_saved += u64::from(req.estimated_context_tokens) * 3 / 4;
+            drop(st);
+            let lane = pinned_task.spec().default_lane;
+            let fallbacks = self.available_for_task(catalog, pinned_task, &pinned_model.id);
             return Ok(RouteDecision {
+                task: pinned_task,
                 lane,
-                model: pinned,
+                model: pinned_model,
+                score: 0,
                 fallbacks,
                 cache_pinned: true,
                 escalated: false,
@@ -102,12 +127,30 @@ impl RouterState {
             });
         }
 
-        // 3. Deterministic <1ms turn classifier (no extra LLM call needed).
-        let (lane, escalated, reason) = classify_turn(req);
-        if escalated {
+        // 3. Deterministic <1ms bilingual task classification + full cross-provider evaluation.
+        let (mut task, mut reason) =
+            classify_task(&req.prompt, req.has_images, req.estimated_context_tokens);
+        let mut escalated = false;
+
+        if req.prior_turn_failed {
+            escalated = true;
             self.stats.lock().unwrap().escalations += 1;
+            if !matches!(
+                task,
+                TaskKind::Debugging
+                    | TaskKind::Architecture
+                    | TaskKind::Security
+                    | TaskKind::DeviceControl
+            ) {
+                task = TaskKind::Debugging;
+            }
+            reason = format!(
+                "escalated to {} after prior turn failure or correction",
+                task.spec().slug
+            );
         }
-        self.select_from_lane(catalog, lane, req, escalated, reason)
+
+        self.select_for_task(catalog, task, req, escalated, reason)
     }
 
     pub fn mark_cooldown(&self, model: &DiscoveredModel, duration: Duration) {
@@ -123,9 +166,65 @@ impl RouterState {
         self.stats.lock().unwrap().clone()
     }
 
+    fn select_for_task(
+        &self,
+        catalog: &Catalog,
+        task: TaskKind,
+        req: &RouteRequest,
+        escalated: bool,
+        reason: String,
+    ) -> Result<RouteDecision, String> {
+        let mut ranked = rank_models_for_task(catalog, task);
+        if ranked.is_empty() {
+            return Err(
+                "no models discovered; authenticate a provider with `amr auth key <provider>` or start Ollama"
+                    .to_string(),
+            );
+        }
+
+        // Filter to models with sufficient context window when any match.
+        let ctx_ok: Vec<_> = ranked
+            .iter()
+            .filter(|(m, _, _)| m.context_window >= req.estimated_context_tokens)
+            .cloned()
+            .collect();
+        if !ctx_ok.is_empty() {
+            ranked = ctx_ok;
+        }
+
+        // Prefer non-cooled-down models first, preserving evaluated rank order.
+        let (healthy, cooling): (Vec<_>, Vec<_>) = ranked
+            .into_iter()
+            .partition(|(m, _, _)| !self.is_cooled_down(m));
+        let mut ordered = healthy;
+        ordered.extend(cooling);
+
+        let (chosen, score, eval_note) = ordered.remove(0);
+        let fallbacks = ordered.into_iter().map(|(m, _, _)| m).collect();
+
+        if let Some(sid) = &req.session_id {
+            self.session_pins
+                .lock()
+                .unwrap()
+                .insert(sid.clone(), (task, chosen.clone(), Instant::now()));
+        }
+
+        Ok(RouteDecision {
+            task,
+            lane: task.spec().default_lane,
+            model: chosen,
+            score,
+            fallbacks,
+            cache_pinned: false,
+            escalated,
+            reason: format!("{reason}; score={score} ({eval_note})"),
+        })
+    }
+
     fn select_from_lane(
         &self,
         catalog: &Catalog,
+        task: TaskKind,
         lane: Lane,
         req: &RouteRequest,
         escalated: bool,
@@ -147,7 +246,6 @@ impl RouterState {
             );
         }
 
-        // Prefer non-cooled-down models first, preserving rank order.
         let (healthy, cooling): (Vec<_>, Vec<_>) = candidates
             .into_iter()
             .partition(|m| !self.is_cooled_down(m));
@@ -155,7 +253,6 @@ impl RouterState {
         ordered.extend(cooling);
 
         let chosen = ordered.remove(0);
-        // Append remaining catalog models as last-resort failover if every model in this lane is throttled.
         for extra in catalog.candidates(Lane::Balanced) {
             if extra.id != chosen.id && !ordered.iter().any(|m| m.id == extra.id) {
                 ordered.push(extra);
@@ -165,12 +262,14 @@ impl RouterState {
             self.session_pins
                 .lock()
                 .unwrap()
-                .insert(sid.clone(), (chosen.clone(), Instant::now()));
+                .insert(sid.clone(), (task, chosen.clone(), Instant::now()));
         }
 
         Ok(RouteDecision {
+            task,
             lane,
             model: chosen,
+            score: 0,
             fallbacks: ordered,
             cache_pinned: false,
             escalated,
@@ -178,14 +277,14 @@ impl RouterState {
         })
     }
 
-    fn get_pinned(&self, sid: &str) -> Option<DiscoveredModel> {
+    fn get_pinned(&self, sid: &str) -> Option<(TaskKind, DiscoveredModel)> {
         let mut pins = self.session_pins.lock().unwrap();
-        let (model, at) = pins.get(sid)?;
+        let (task, model, at) = pins.get(sid)?;
         if at.elapsed() > Duration::from_secs(1800) {
             pins.remove(sid);
             return None;
         }
-        Some(model.clone())
+        Some((*task, model.clone()))
     }
 
     fn is_cooled_down(&self, model: &DiscoveredModel) -> bool {
@@ -201,122 +300,35 @@ impl RouterState {
         }
     }
 
-    fn available_candidates(
+    fn available_for_task(
         &self,
         catalog: &Catalog,
-        lane: Lane,
+        task: TaskKind,
         exclude_id: &str,
     ) -> Vec<DiscoveredModel> {
-        catalog
-            .candidates(lane)
+        rank_models_for_task(catalog, task)
             .into_iter()
+            .map(|(m, _, _)| m)
             .filter(|m| m.id != exclude_id && !self.is_cooled_down(m))
             .collect()
     }
 }
 
-pub fn classify_turn(req: &RouteRequest) -> (Lane, bool, String) {
-    if req.has_images {
-        return (
-            Lane::Vision,
-            false,
-            "request includes image input".to_string(),
-        );
+fn default_task_for_lane(lane: Lane) -> TaskKind {
+    match lane {
+        Lane::Fast => TaskKind::Quick,
+        Lane::Balanced => TaskKind::Coding,
+        Lane::Reasoning => TaskKind::Architecture,
+        Lane::Vision => TaskKind::VisionUi,
     }
-
-    if req.prior_turn_failed {
-        return (
-            Lane::Reasoning,
-            true,
-            "escalated to reasoning lane after prior turn failure or correction".to_string(),
-        );
-    }
-
-    let lower = req.prompt.to_ascii_lowercase();
-    let chars = req.prompt.chars().count();
-
-    let reasoning_cues = [
-        "architect",
-        "architecture",
-        "redesign",
-        "race condition",
-        "deadlock",
-        "borrow checker",
-        "borrow-checker",
-        "security audit",
-        "vulnerability",
-        "proof",
-        "prove",
-        "migrate",
-        "refactor across",
-        "root cause",
-        "stack trace",
-        "panicked at",
-        "concurrency",
-        "diseña",
-        "arquitectura",
-        "audita",
-        "depura",
-        "concurrencia",
-    ];
-
-    let coding_cues = [
-        "implement",
-        "fix ",
-        "bug",
-        "test",
-        "function",
-        "module",
-        "diff",
-        "patch",
-        "compile",
-        "cargo",
-        "typescript",
-        "python",
-        "rust",
-        "sql",
-        "endpoint",
-        "implementa",
-        "corrige",
-        "prueba",
-        "```",
-    ];
-
-    let reasoning_hits = reasoning_cues
-        .iter()
-        .filter(|c| lower.contains(**c))
-        .count();
-    let coding_hits = coding_cues.iter().filter(|c| lower.contains(**c)).count();
-
-    if reasoning_hits >= 1 || chars > 1800 || req.estimated_context_tokens > 80_000 {
-        return (
-            Lane::Reasoning,
-            false,
-            format!("complex reasoning/architecture signal (cues={reasoning_hits}, chars={chars})"),
-        );
-    }
-
-    if coding_hits >= 1 || chars > 260 {
-        return (
-            Lane::Balanced,
-            false,
-            format!("standard coding task (cues={coding_hits}, chars={chars})"),
-        );
-    }
-
-    (
-        Lane::Fast,
-        false,
-        format!("short routine prompt (chars={chars})"),
-    )
 }
 
 fn parse_virtual_lane(raw: &str) -> Option<Lane> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "auto:fast" | "fast" => Some(Lane::Fast),
-        "auto:balanced" | "balanced" => Some(Lane::Balanced),
-        "auto:reasoning" | "reasoning" => Some(Lane::Reasoning),
-        "auto:vision" | "vision" => Some(Lane::Vision),
+        "auto:fast" => Some(Lane::Fast),
+        "auto:balanced" => Some(Lane::Balanced),
+        "auto:reasoning" => Some(Lane::Reasoning),
+        "auto:vision" => Some(Lane::Vision),
         _ => None,
     }
 }
@@ -355,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn routes_simple_complex_vision_and_pins_tool_continuations() {
+    fn routes_tasks_pins_tool_continuations_and_handles_failover() {
         let router = RouterState::default();
         let catalog = sample_catalog();
 
@@ -373,10 +385,11 @@ mod tests {
                 },
             )
             .unwrap();
+        assert_eq!(fast.task, TaskKind::Quick);
         assert_eq!(fast.lane, Lane::Fast);
         assert_eq!(fast.model.id, "gpt-5-mini");
 
-        // Tool continuation stays pinned to preserve prompt cache even if text looks complex.
+        // Tool continuation stays pinned to preserve prompt cache.
         let pinned = router
             .decide(
                 &catalog,
@@ -394,6 +407,23 @@ mod tests {
         assert!(pinned.cache_pinned);
         assert_eq!(pinned.model.id, "gpt-5-mini");
 
+        // Explicit virtual task alias works directly.
+        let atlassian = router
+            .decide(
+                &catalog,
+                &RouteRequest {
+                    prompt: "Draft release notes".into(),
+                    requested_model: Some("auto:atlassian".into()),
+                    session_id: None,
+                    is_tool_continuation: false,
+                    has_images: false,
+                    prior_turn_failed: false,
+                    estimated_context_tokens: 500,
+                },
+            )
+            .unwrap();
+        assert_eq!(atlassian.task, TaskKind::Atlassian);
+
         // New turn with prior failure escalates automatically.
         let escalated = router
             .decide(
@@ -409,6 +439,7 @@ mod tests {
                 },
             )
             .unwrap();
+        assert_eq!(escalated.task, TaskKind::Debugging);
         assert_eq!(escalated.lane, Lane::Reasoning);
         assert!(escalated.escalated);
 

@@ -5,4 +5,5 @@ pub mod ecosystem;
 pub mod providers;
 pub mod proxy;
 pub mod router;
+pub mod tasks;
 pub mod vault;

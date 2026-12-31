@@ -111,10 +111,11 @@ async fn end_to_end_discovery_routing_failover_and_studio_report() {
         .await
         .unwrap();
     assert_eq!(fast_resp.status(), StatusCode::OK);
+    assert_eq!(fast_resp.headers()["x-amr-task"], "quick");
     assert_eq!(fast_resp.headers()["x-amr-lane"], "fast");
     assert_eq!(fast_resp.headers()["x-amr-model"], "gpt-5-mini");
 
-    // 4. Complex architecture prompt selects reasoning (o3), hits 429, and fails over cleanly.
+    // 4. Complex architecture prompt selects architecture/reasoning (o3), hits 429, and fails over cleanly.
     let complex_resp = client
         .post(format!("{proxy_url}/v1/chat/completions"))
         .header("x-amr-session", "sess-2")
@@ -130,7 +131,20 @@ async fn end_to_end_discovery_routing_failover_and_studio_report() {
     // o3 returned 429, so failover must succeed via gpt-5-mini (the remaining discovered model).
     assert_eq!(complex_resp.headers()["x-amr-model"], "gpt-5-mini");
 
-    // 5. Sanitized Studio report conforms to agent.router.v1 and never leaks secrets.
+    // 5. Explicit virtual task alias (e.g., Atlassian / Jira / Confluence) routes cleanly.
+    let atlassian_resp = client
+        .post(format!("{proxy_url}/v1/chat/completions"))
+        .json(&json!({
+            "model": "auto:atlassian",
+            "messages": [{"role": "user", "content": "Prepara un borrador de incidencia"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(atlassian_resp.status(), StatusCode::OK);
+    assert_eq!(atlassian_resp.headers()["x-amr-task"], "atlassian");
+
+    // 6. Sanitized Studio report conforms to agent.router.v1, covers all 16 tasks, and never leaks secrets.
     let report = build_report(
         &catalog,
         proxy_state.router.stats(),
@@ -141,7 +155,11 @@ async fn end_to_end_discovery_routing_failover_and_studio_report() {
     assert!(!serialized.contains("sk-test-token"));
     assert_eq!(report.schema, "agent.router.v1");
     assert!(report.ok);
-    assert_eq!(report.stats.requests, 2);
+    assert_eq!(report.tasks.len(), 16);
+    assert!(report.tasks.contains_key("atlassian"));
+    assert!(report.tasks.contains_key("device_control"));
+    assert!(report.tasks.contains_key("translation"));
+    assert_eq!(report.stats.requests, 3);
     assert!(report.stats.failovers >= 1);
 
     handle.abort();

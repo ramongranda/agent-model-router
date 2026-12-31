@@ -1,6 +1,7 @@
 use crate::discovery::{Catalog, Lane};
 use crate::providers::{ProviderId, ResolvedProvider, WireProtocol};
 use crate::router::{RouteRequest, RouterState};
+use crate::tasks::{ALL_TASKS, TaskKind};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -84,6 +85,14 @@ async fn list_models(State(state): State<ProxyState>) -> Json<Value> {
         json!({"id": "auto:reasoning", "object": "model", "owned_by": "agent-model-router"}),
         json!({"id": "auto:vision", "object": "model", "owned_by": "agent-model-router"}),
     ];
+    for t in ALL_TASKS {
+        data.push(json!({
+            "id": format!("auto:{}", t.slug),
+            "object": "model",
+            "owned_by": "agent-model-router",
+            "description": t.description
+        }));
+    }
     for m in &catalog.models {
         data.push(json!({
             "id": format!("{}/{}", m.provider.spec().slug, m.id),
@@ -208,6 +217,7 @@ async fn dispatch_with_failover(
                     body,
                     candidate.provider.spec().slug,
                     &candidate.id,
+                    decision.task,
                     decision.lane,
                     decision.cache_pinned,
                 );
@@ -228,6 +238,7 @@ async fn dispatch_with_failover(
                     body,
                     candidate.provider.spec().slug,
                     &candidate.id,
+                    decision.task,
                     decision.lane,
                     decision.cache_pinned,
                 );
@@ -376,6 +387,7 @@ fn build_routed_response(
     body: Value,
     provider: &str,
     model: &str,
+    task: TaskKind,
     lane: Lane,
     cache_pinned: bool,
 ) -> Response {
@@ -383,6 +395,7 @@ fn build_routed_response(
     let headers = resp.headers_mut();
     insert_header(headers, "x-amr-provider", provider);
     insert_header(headers, "x-amr-model", model);
+    insert_header(headers, "x-amr-task", task.spec().slug);
     insert_header(headers, "x-amr-lane", &format!("{lane:?}").to_lowercase());
     insert_header(
         headers,

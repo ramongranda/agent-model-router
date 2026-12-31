@@ -4,12 +4,13 @@
   "title": "agent.router.v1",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema", "updated_at", "ok", "checks", "providers", "lanes", "stats"],
+  "required": ["schema", "updated_at", "ok", "checks", "providers", "lanes", "tasks", "stats"],
   "properties": {
     "schema": { "const": "agent.router.v1" },
     "updated_at": { "type": "integer", "minimum": 0 },
     "listen_url": { "type": ["string", "null"] },
     "ok": { "type": "boolean" },
+    "amk_memory_connected": { "type": "boolean" },
     "checks": {
       "type": "array",
       "items": {
@@ -48,15 +49,20 @@
         "vision": { "type": ["string", "null"] }
       }
     },
+    "tasks": {
+      "type": "object",
+      "additionalProperties": { "type": ["string", "null"] }
+    },
     "stats": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["requests", "cache_pinned", "escalations", "failovers"],
+      "required": ["requests", "cache_pinned", "escalations", "failovers", "estimated_tokens_saved"],
       "properties": {
         "requests": { "type": "integer", "minimum": 0 },
         "cache_pinned": { "type": "integer", "minimum": 0 },
         "escalations": { "type": "integer", "minimum": 0 },
-        "failovers": { "type": "integer", "minimum": 0 }
+        "failovers": { "type": "integer", "minimum": 0 },
+        "estimated_tokens_saved": { "type": "integer", "minimum": 0 }
       }
     }
   }

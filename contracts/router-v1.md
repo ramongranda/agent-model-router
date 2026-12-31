@@ -18,4 +18,5 @@ This contract defines the sanitized, metadata-only JSON written by `agent-model-
 | `checks` | array of `{name, status, detail}` | Compatible with Studio's `devops.json` aggregation (`status` in `ok`, `error`, `skip`). |
 | `providers` | array of `{id, auth_mode, healthy, model_count}` | Connected providers and discovered model counts. |
 | `lanes` | object `{fast, balanced, reasoning, vision}` | Currently selected primary model ID per lane (or `null`). |
+| `tasks` | object `{<task_slug>: "provider/model" \| null}` | Best evaluated model across all connected providers for each of the 16 task categories (`coding`, `testing`, `documentation`, `translation`, `device_control`, `atlassian`, `project_management`, etc.). |
 | `stats` | object `{requests, cache_pinned, escalations, failovers}` | Session aggregate routing counters. |
