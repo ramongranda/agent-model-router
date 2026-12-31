@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ramongranda/agent-model-router/contracts/router-v1.schema.json",
+  "title": "agent.router.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "updated_at", "ok", "checks", "providers", "lanes", "stats"],
+  "properties": {
+    "schema": { "const": "agent.router.v1" },
+    "updated_at": { "type": "integer", "minimum": 0 },
+    "listen_url": { "type": ["string", "null"] },
+    "ok": { "type": "boolean" },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "status", "detail"],
+        "properties": {
+          "name": { "type": "string" },
+          "status": { "enum": ["ok", "error", "skip"] },
+          "detail": { "type": "string" }
+        }
+      }
+    },
+    "providers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "auth_mode", "healthy", "model_count"],
+        "properties": {
+          "id": { "type": "string" },
+          "auth_mode": { "enum": ["keyring", "env", "local", "none"] },
+          "healthy": { "type": "boolean" },
+          "model_count": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "lanes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fast", "balanced", "reasoning", "vision"],
+      "properties": {
+        "fast": { "type": ["string", "null"] },
+        "balanced": { "type": ["string", "null"] },
+        "reasoning": { "type": ["string", "null"] },
+        "vision": { "type": ["string", "null"] }
+      }
+    },
+    "stats": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requests", "cache_pinned", "escalations", "failovers"],
+      "properties": {
+        "requests": { "type": "integer", "minimum": 0 },
+        "cache_pinned": { "type": "integer", "minimum": 0 },
+        "escalations": { "type": "integer", "minimum": 0 },
+        "failovers": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

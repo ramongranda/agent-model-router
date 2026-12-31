@@ -1,0 +1,78 @@
+# Agent Model Router (`amr`)
+
+**Zero-config local model router in Rust for coding agents.** Auto-discovers available models from your connected API keys, web/OAuth logins, and local runtimes, classifies them automatically by capability and cost tier, and routes every turn to the best model for the task—without writing YAML or TOML model routing files.
+
+Designed to work with **Codex**, **GitHub Copilot**, **Gemini CLI**, and **OpenCode**, and integrated directly into the **Agent** ecosystem.
+
+## Agent ecosystem
+
+Agent is a family of local-first Rust tools for coding agents. Choose the components that fit your workflow.
+
+| Project | Role |
+| --- | --- |
+| [Agent Memory Kit](https://github.com/ramongranda/agent-memory-kit) | Share scoped Markdown memory across coding agents and manage local credentials (`amk-vault`). |
+| [Agent Memory Studio](https://github.com/ramongranda/agent-memory-studio) | Monitor Agent activity on the web, Windows, Linux and macOS. Pair Android or iOS for live reports and individual reviews. |
+| [SkyVektor](https://github.com/ramongranda/skyvektor) | Test desktop workflows in a simulator and compare scripted runs. |
+| [Agent DevOps Kit](https://github.com/ramongranda/agent-devops-kit) | Local MCP stdio bridge for Jenkins, Jira, Confluence, GitHub Actions and SonarQube. |
+| [Agent Model Router](https://github.com/ramongranda/agent-model-router) **(this repository)** | Zero-config local model router with auto-discovery, API/web auth, and cache-friendly routing across coding agents. |
+
+## Design principles
+
+1. **Zero routing config files.** The only setup is authenticating the providers you already have—via hidden terminal API key (`amr auth key`), browser/device web login (`amr auth login`), standard environment variables (`OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `GITHUB_TOKEN`), or local loopback runtimes (`Ollama`, `LM Studio`).
+2. **Secrets stay in the OS keyring.** Credentials use the `agent-memory-kit` keyring namespace (`vault-v1` conventions) and are zeroized in memory. No plaintext secret files are written to disk.
+3. **Live auto-discovery.** Queries each connected provider's live model catalog (`/v1/models`, Gemini `/v1beta/models`, GitHub Models, Ollama `/api/tags`) and assigns models dynamically into four lanes: `fast`, `balanced`, `reasoning`, and `vision`.
+4. **Cache-friendly turn-boundary routing.** Runs a `< 1 ms` deterministic classifier in Rust on each new user turn (complexity, code/diff/stacktrace cues, context size, image presence, and prior-turn failure/correction escalation) and pins the selected model across tool-call continuations so prompt caching stays intact.
+5. **Protocol translation + failover.** One loopback HTTP server (`127.0.0.1`) serving OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), Anthropic Messages (`/v1/messages`), and Gemini (`/v1beta/models/{model}:generateContent`) with automatic `429`/`5xx` failover and cooldowns.
+
+## Quick start
+
+```bash
+cargo build --locked --release
+
+# 1. Authenticate at least one provider (stored in OS keyring — no config file)
+amr auth key openai          # or: anthropic | gemini | github | openrouter
+amr auth login github        # GitHub Device Flow (browser login for Copilot / GitHub Models)
+
+# 2. Auto-discover models across all connected providers and local runtimes
+amr discover
+
+# 3. Preview how a prompt will be routed (zero network calls if cached / offline)
+amr route "Fix this Rust borrow-checker error across 4 modules and redesign the trait boundary"
+
+# 4. Start the local zero-config router on loopback
+amr serve --port 8787
+
+# 5. Inspect client connection snippets (Codex, OpenCode, Gemini CLI, Copilot)
+amr connect codex --url http://127.0.0.1:8787
+amr connect opencode --url http://127.0.0.1:8787
+amr connect gemini --url http://127.0.0.1:8787
+amr connect copilot --url http://127.0.0.1:8787
+
+# 6. Check health and publish Studio telemetry (~/.agent-memory-studio/router.json)
+amr doctor --json
+```
+
+## Client compatibility notes
+
+| Client | Connection mode | Notes |
+| --- | --- | --- |
+| **Codex** | Direct local proxy (`OPENAI_BASE_URL` / provider base URL) | Supports `/v1/responses` and `/v1/chat/completions`. |
+| **OpenCode** | Direct local proxy (OpenAI-compatible provider URL) | Uses `/v1/models` for picker auto-population and `/v1/chat/completions`. |
+| **Gemini CLI** | Direct local proxy (`GEMINI_API_BASE` or OpenAI-compat) | Supports `/v1beta/models/{model}:generateContent` and `/v1/chat/completions`. |
+| **GitHub Copilot** | Upstream provider via `amr auth login github` + BYOK OpenAI endpoint where supported | Copilot's native subscription endpoint cannot always be redirected; `amr` both consumes GitHub Models/Copilot as an upstream provider and exposes a BYOK endpoint + CLI route advisor. |
+
+## Ecosystem integration
+
+- **Agent Memory Studio**: `amr serve` and `amr doctor --json` publish a sanitized `agent.router.v1` snapshot to `~/.agent-memory-studio/router.json` (see [contracts/router-v1.md](contracts/router-v1.md)), using the same `checks[].status` (`ok`/`error`/`skip`) format as `agent-devops-kit doctor --json`.
+- **Agent Memory Kit**: Shares the `agent-memory-kit` OS keyring namespace (ready to switch directly to `amk-vault` once merged onto `agent-memory-kit/main`) and ships [skills/amr-guide/SKILL.md](skills/amr-guide/SKILL.md) in the 2-file `amk-skills` format.
+- **SkyVektor & Agent DevOps Kit**: Any coding agent using `amr` gets automatic fast/reasoning lane routing when running SkyVektor mock suites or DevOps Kit diagnostics, without touching MCP permissions or credential boundaries.
+
+## Development & verification
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --locked
+```
+
+See [PLAN.md](PLAN.md) for the milestone roadmap and [AGENTS.md](AGENTS.md) for repository workflow rules.
