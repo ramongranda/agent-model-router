@@ -1,5 +1,6 @@
 use crate::discovery::{Catalog, DiscoveredModel, Lane};
-use crate::tasks::{TaskKind, classify_task, rank_models_for_task};
+use crate::outcomes::OutcomeLedger;
+use crate::tasks::{TaskKind, classify_task, rank_models_for_task_with_ledger};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -41,19 +42,29 @@ pub struct RouterState {
     session_pins: Mutex<HashMap<String, (TaskKind, DiscoveredModel, Instant)>>,
     cooldowns: Mutex<HashMap<String, Instant>>,
     stats: Mutex<RoutingStats>,
+    ledger: OutcomeLedger,
 }
 
 impl Default for RouterState {
     fn default() -> Self {
-        Self {
-            session_pins: Mutex::new(HashMap::new()),
-            cooldowns: Mutex::new(HashMap::new()),
-            stats: Mutex::new(RoutingStats::default()),
-        }
+        Self::with_ledger(OutcomeLedger::in_memory())
     }
 }
 
 impl RouterState {
+    pub fn with_ledger(ledger: OutcomeLedger) -> Self {
+        Self {
+            session_pins: Mutex::new(HashMap::new()),
+            cooldowns: Mutex::new(HashMap::new()),
+            stats: Mutex::new(RoutingStats::default()),
+            ledger,
+        }
+    }
+
+    pub fn ledger(&self) -> &OutcomeLedger {
+        &self.ledger
+    }
+
     pub fn decide(&self, catalog: &Catalog, req: &RouteRequest) -> Result<RouteDecision, String> {
         let mut stats = self.stats.lock().unwrap();
         stats.requests += 1;
@@ -174,7 +185,7 @@ impl RouterState {
         escalated: bool,
         reason: String,
     ) -> Result<RouteDecision, String> {
-        let mut ranked = rank_models_for_task(catalog, task);
+        let mut ranked = rank_models_for_task_with_ledger(catalog, task, Some(&self.ledger));
         if ranked.is_empty() {
             return Err(
                 "no models discovered; authenticate a provider with `amr auth key <provider>` or start Ollama"
@@ -200,6 +211,11 @@ impl RouterState {
         ordered.extend(cooling);
 
         let (chosen, score, eval_note) = ordered.remove(0);
+        if chosen.cost_tier <= 1 {
+            // Routing routine/fast tasks to an economical or local model saves ~60% frontier token cost.
+            self.stats.lock().unwrap().estimated_tokens_saved +=
+                u64::from(req.estimated_context_tokens).max(256) * 3 / 5;
+        }
         let fallbacks = ordered.into_iter().map(|(m, _, _)| m).collect();
 
         if let Some(sid) = &req.session_id {
@@ -306,7 +322,7 @@ impl RouterState {
         task: TaskKind,
         exclude_id: &str,
     ) -> Vec<DiscoveredModel> {
-        rank_models_for_task(catalog, task)
+        rank_models_for_task_with_ledger(catalog, task, Some(&self.ledger))
             .into_iter()
             .map(|(m, _, _)| m)
             .filter(|m| m.id != exclude_id && !self.is_cooled_down(m))

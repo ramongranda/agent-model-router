@@ -586,6 +586,16 @@ pub fn rank_models_for_task(
     catalog: &Catalog,
     task: TaskKind,
 ) -> Vec<(DiscoveredModel, i32, String)> {
+    rank_models_for_task_with_ledger(catalog, task, None)
+}
+
+/// Evaluates EVERY discovered model across ALL connected providers, adding empirical
+/// reliability and latency adjustments from `OutcomeLedger` when provided.
+pub fn rank_models_for_task_with_ledger(
+    catalog: &Catalog,
+    task: TaskKind,
+    ledger: Option<&crate::outcomes::OutcomeLedger>,
+) -> Vec<(DiscoveredModel, i32, String)> {
     let latency_by_provider: BTreeMap<_, _> = catalog
         .providers
         .iter()
@@ -597,8 +607,14 @@ pub fn rank_models_for_task(
         .iter()
         .map(|m| {
             let lat = latency_by_provider.get(&m.provider).copied().flatten();
-            let (score, rationale) = score_model_for_task(m, task, lat);
-            (m.clone(), score, rationale)
+            let (base_score, mut rationale) = score_model_for_task(m, task, lat);
+            let adj = ledger
+                .map(|l| l.adjustment(m.provider.spec().slug, &m.id, task))
+                .unwrap_or(0);
+            if adj != 0 {
+                rationale.push_str(&format!(" empirical={adj:+}"));
+            }
+            (m.clone(), base_score + adj, rationale)
         })
         .collect();
 

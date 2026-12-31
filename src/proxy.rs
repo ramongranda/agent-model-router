@@ -25,6 +25,14 @@ pub struct ProxyState {
 
 impl ProxyState {
     pub fn new(providers: Vec<ResolvedProvider>, catalog: Catalog) -> Self {
+        Self::with_router(providers, catalog, RouterState::default())
+    }
+
+    pub fn with_router(
+        providers: Vec<ResolvedProvider>,
+        catalog: Catalog,
+        router: RouterState,
+    ) -> Self {
         let map = providers
             .into_iter()
             .map(|p| (p.spec.id, p))
@@ -38,7 +46,7 @@ impl ProxyState {
             client,
             providers: Arc::new(map),
             catalog: Arc::new(RwLock::new(catalog)),
-            router: Arc::new(RouterState::default()),
+            router: Arc::new(router),
         }
     }
 }
@@ -194,6 +202,7 @@ async fn dispatch_with_failover(
         }
     };
 
+    let wants_stream = original_payload["stream"].as_bool().unwrap_or(false);
     let mut attempts = vec![decision.model.clone()];
     attempts.extend(decision.fallbacks.into_iter().take(2));
 
@@ -202,19 +211,57 @@ async fn dispatch_with_failover(
         let Some(provider) = state.providers.get(&candidate.provider) else {
             continue;
         };
+        let started = std::time::Instant::now();
         match forward_to_provider(
             &state.client,
             provider,
             &candidate.id,
             &original_payload,
             format,
+            wants_stream,
         )
         .await
         {
-            Ok((status, body)) if status.is_success() => {
+            Ok(resp) if resp.status().is_success() => {
+                let elapsed = started.elapsed().as_millis() as u64;
+                state.router.ledger().record_success(
+                    candidate.provider.spec().slug,
+                    &candidate.id,
+                    decision.task,
+                    elapsed,
+                );
+                let status = resp.status();
+                let is_sse = wants_stream
+                    || resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|ct| ct.contains("text/event-stream"));
+                if is_sse {
+                    let body = axum::body::Body::from_stream(resp.bytes_stream());
+                    let mut out = Response::new(body);
+                    *out.status_mut() = status;
+                    insert_header(
+                        out.headers_mut(),
+                        "content-type",
+                        "text/event-stream; charset=utf-8",
+                    );
+                    attach_routing_headers(
+                        out.headers_mut(),
+                        candidate.provider.spec().slug,
+                        &candidate.id,
+                        decision.task,
+                        decision.lane,
+                        decision.cache_pinned,
+                    );
+                    return out;
+                }
+                let json_body: Value = resp.json().await.unwrap_or_else(
+                    |_| json!({"error": {"message": "non-JSON upstream response"}}),
+                );
                 return build_routed_response(
                     status,
-                    body,
+                    json_body,
                     candidate.provider.spec().slug,
                     &candidate.id,
                     decision.task,
@@ -222,20 +269,37 @@ async fn dispatch_with_failover(
                     decision.cache_pinned,
                 );
             }
-            Ok((status, body))
-                if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() =>
+            Ok(resp)
+                if resp.status() == StatusCode::TOO_MANY_REQUESTS
+                    || resp.status().is_server_error() =>
             {
+                let status = resp.status();
+                state.router.ledger().record_failure(
+                    candidate.provider.spec().slug,
+                    &candidate.id,
+                    decision.task,
+                    true,
+                );
                 state
                     .router
                     .mark_cooldown(&candidate, Duration::from_secs(30));
                 last_error = format!("{} returned HTTP {status}", candidate.provider.spec().slug);
-                let _ = body;
                 continue;
             }
-            Ok((status, body)) => {
+            Ok(resp) => {
+                let status = resp.status();
+                state.router.ledger().record_failure(
+                    candidate.provider.spec().slug,
+                    &candidate.id,
+                    decision.task,
+                    false,
+                );
+                let json_body: Value = resp.json().await.unwrap_or_else(
+                    |_| json!({"error": {"message": "non-JSON upstream response"}}),
+                );
                 return build_routed_response(
                     status,
-                    body,
+                    json_body,
                     candidate.provider.spec().slug,
                     &candidate.id,
                     decision.task,
@@ -244,6 +308,12 @@ async fn dispatch_with_failover(
                 );
             }
             Err(err) => {
+                state.router.ledger().record_failure(
+                    candidate.provider.spec().slug,
+                    &candidate.id,
+                    decision.task,
+                    true,
+                );
                 state
                     .router
                     .mark_cooldown(&candidate, Duration::from_secs(30));
@@ -265,7 +335,8 @@ async fn forward_to_provider(
     model_id: &str,
     payload: &Value,
     incoming: UpstreamFormat,
-) -> Result<(StatusCode, Value), String> {
+    wants_stream: bool,
+) -> Result<reqwest::Response, String> {
     let mut forwarded = payload.clone();
     if let Some(obj) = forwarded.as_object_mut() {
         obj.insert("model".to_string(), Value::String(model_id.to_string()));
@@ -310,7 +381,12 @@ async fn forward_to_provider(
             (url, b)
         }
         (WireProtocol::Gemini, _) => {
-            let url = format!("{}/models/{model_id}:generateContent", provider.base_url);
+            let action = if wants_stream {
+                "streamGenerateContent?alt=sse"
+            } else {
+                "generateContent"
+            };
+            let url = format!("{}/models/{model_id}:{action}", provider.base_url);
             let body = if matches!(incoming, UpstreamFormat::GeminiGenerate) {
                 forwarded
             } else {
@@ -324,16 +400,10 @@ async fn forward_to_provider(
         }
     };
 
-    let resp = req_builder
+    req_builder
         .send()
         .await
-        .map_err(|_| format!("failed to reach upstream {url}"))?;
-    let status = resp.status();
-    let json_body: Value = resp
-        .json()
-        .await
-        .unwrap_or_else(|_| json!({"error": {"message": "non-JSON upstream response"}}));
-    Ok((status, json_body))
+        .map_err(|_| format!("failed to reach upstream {url}"))
 }
 
 fn openai_to_anthropic_payload(payload: &Value, model_id: &str) -> Value {
@@ -382,6 +452,25 @@ fn openai_to_gemini_payload(payload: &Value) -> Value {
     json!({"contents": contents})
 }
 
+fn attach_routing_headers(
+    headers: &mut HeaderMap,
+    provider: &str,
+    model: &str,
+    task: TaskKind,
+    lane: Lane,
+    cache_pinned: bool,
+) {
+    insert_header(headers, "x-amr-provider", provider);
+    insert_header(headers, "x-amr-model", model);
+    insert_header(headers, "x-amr-task", task.spec().slug);
+    insert_header(headers, "x-amr-lane", &format!("{lane:?}").to_lowercase());
+    insert_header(
+        headers,
+        "x-amr-cache-pinned",
+        if cache_pinned { "true" } else { "false" },
+    );
+}
+
 fn build_routed_response(
     status: StatusCode,
     body: Value,
@@ -392,15 +481,13 @@ fn build_routed_response(
     cache_pinned: bool,
 ) -> Response {
     let mut resp = (status, Json(body)).into_response();
-    let headers = resp.headers_mut();
-    insert_header(headers, "x-amr-provider", provider);
-    insert_header(headers, "x-amr-model", model);
-    insert_header(headers, "x-amr-task", task.spec().slug);
-    insert_header(headers, "x-amr-lane", &format!("{lane:?}").to_lowercase());
-    insert_header(
-        headers,
-        "x-amr-cache-pinned",
-        if cache_pinned { "true" } else { "false" },
+    attach_routing_headers(
+        resp.headers_mut(),
+        provider,
+        model,
+        task,
+        lane,
+        cache_pinned,
     );
     resp
 }

@@ -43,13 +43,23 @@ async fn start_mock_openai(fail_first_model: Option<&str>) -> String {
             "/chat/completions",
             post(
                 |State(st): State<MockUpstream>, Json(body): Json<Value>| async move {
+                    use axum::response::IntoResponse;
                     st.hits.fetch_add(1, Ordering::SeqCst);
                     let model = body["model"].as_str().unwrap_or_default().to_string();
                     if st.fail_first_model.as_deref() == Some(model.as_str()) {
                         return (
                             StatusCode::TOO_MANY_REQUESTS,
                             Json(json!({"error": {"message": "rate limited"}})),
-                        );
+                        )
+                            .into_response();
+                    }
+                    if body["stream"].as_bool() == Some(true) {
+                        return (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            format!("data: {{\"model\":\"{model}\",\"delta\":\"hi\"}}\n\ndata: [DONE]\n\n"),
+                        )
+                            .into_response();
                     }
                     (
                         StatusCode::OK,
@@ -59,6 +69,7 @@ async fn start_mock_openai(fail_first_model: Option<&str>) -> String {
                             "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}]
                         })),
                     )
+                        .into_response()
                 },
             ),
         )
@@ -131,11 +142,12 @@ async fn end_to_end_discovery_routing_failover_and_studio_report() {
     // o3 returned 429, so failover must succeed via gpt-5-mini (the remaining discovered model).
     assert_eq!(complex_resp.headers()["x-amr-model"], "gpt-5-mini");
 
-    // 5. Explicit virtual task alias (e.g., Atlassian / Jira / Confluence) routes cleanly.
+    // 5. Explicit virtual task alias (e.g., Atlassian / Jira / Confluence) with true SSE streaming.
     let atlassian_resp = client
         .post(format!("{proxy_url}/v1/chat/completions"))
         .json(&json!({
             "model": "auto:atlassian",
+            "stream": true,
             "messages": [{"role": "user", "content": "Prepara un borrador de incidencia"}]
         }))
         .send()
@@ -143,8 +155,19 @@ async fn end_to_end_discovery_routing_failover_and_studio_report() {
         .unwrap();
     assert_eq!(atlassian_resp.status(), StatusCode::OK);
     assert_eq!(atlassian_resp.headers()["x-amr-task"], "atlassian");
+    assert!(
+        atlassian_resp.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .contains("text/event-stream")
+    );
+    let sse_text = atlassian_resp.text().await.unwrap();
+    assert!(sse_text.contains("data: [DONE]"));
 
-    // 6. Sanitized Studio report conforms to agent.router.v1, covers all 16 tasks, and never leaks secrets.
+    // 6. Empirical ledger recorded successes and failovers automatically.
+    assert!(!proxy_state.router.ledger().snapshot().is_empty());
+
+    // 7. Sanitized Studio report conforms to agent.router.v1, covers all 16 tasks, tracks token savings, and never leaks secrets.
     let report = build_report(
         &catalog,
         proxy_state.router.stats(),
@@ -161,6 +184,7 @@ async fn end_to_end_discovery_routing_failover_and_studio_report() {
     assert!(report.tasks.contains_key("translation"));
     assert_eq!(report.stats.requests, 3);
     assert!(report.stats.failovers >= 1);
+    assert!(report.stats.estimated_tokens_saved > 0);
 
     handle.abort();
 }

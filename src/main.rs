@@ -2,11 +2,13 @@ use agent_model_router::auth;
 use agent_model_router::connect;
 use agent_model_router::discovery::discover_all;
 use agent_model_router::ecosystem::{build_report, write_studio_report};
+use agent_model_router::outcomes::{OutcomeLedger, sync_matrix_to_amk};
 use agent_model_router::providers::resolve_all;
 use agent_model_router::proxy::{ProxyState, serve};
 use agent_model_router::router::{RouteRequest, RouterState, RoutingStats};
 use agent_model_router::tasks::{ALL_TASKS, TaskKind, evaluate_catalog};
 use clap::{Parser, Subcommand};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[derive(Parser)]
@@ -70,6 +72,12 @@ enum Command {
         #[arg(long, default_value = "http://127.0.0.1:8787")]
         url: String,
     },
+    /// Persist sanitized routing evaluation summary into Agent Memory Kit (AMK) global memory
+    SyncMemory {
+        /// Bound repository path passed to `amk --repo`
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+    },
     /// Run health checks and publish sanitized telemetry for Agent Memory Studio
     Doctor {
         #[arg(long)]
@@ -122,6 +130,7 @@ async fn main() -> ExitCode {
             }
             Err(e) => Err(e),
         },
+        Command::SyncMemory { repo } => run_sync_memory(repo).await,
         Command::Doctor { json, publish } => run_doctor(json, publish).await,
     };
 
@@ -239,7 +248,7 @@ async fn run_route(
 ) -> Result<(), String> {
     let providers = resolve_all(true);
     let catalog = discover_all(&providers).await;
-    let router = RouterState::default();
+    let router = RouterState::with_ledger(OutcomeLedger::load_default());
     let decision = router.decide(
         &catalog,
         &RouteRequest {
@@ -276,7 +285,11 @@ async fn run_route(
 async fn run_serve(port: u16) -> Result<(), String> {
     let providers = resolve_all(true);
     let catalog = discover_all(&providers).await;
-    let state = ProxyState::new(providers, catalog.clone());
+    let state = ProxyState::with_router(
+        providers,
+        catalog.clone(),
+        RouterState::with_ledger(OutcomeLedger::load_default()),
+    );
     let (url, mut handle) = serve(port, state.clone())
         .await
         .map_err(|e| format!("failed to bind loopback server: {e}"))?;
@@ -302,6 +315,17 @@ async fn run_serve(port: u16) -> Result<(), String> {
                 .map_err(|e| format!("server error: {e}"))
         }
     }
+}
+
+async fn run_sync_memory(repo: PathBuf) -> Result<(), String> {
+    let providers = resolve_all(true);
+    let catalog = discover_all(&providers).await;
+    let matrix = evaluate_catalog(&catalog, None);
+    let out = sync_matrix_to_amk(&repo, &matrix).await?;
+    if !out.is_empty() {
+        println!("{out}");
+    }
+    Ok(())
 }
 
 async fn run_doctor(as_json: bool, publish: bool) -> Result<(), String> {
