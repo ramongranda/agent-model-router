@@ -590,11 +590,25 @@ pub fn rank_models_for_task(
 }
 
 /// Evaluates EVERY discovered model across ALL connected providers, adding empirical
-/// reliability and latency adjustments from `OutcomeLedger` when provided.
+/// reliability/latency adjustments and quality-vs-cost `OptimizationMode` automatically.
 pub fn rank_models_for_task_with_ledger(
     catalog: &Catalog,
     task: TaskKind,
     ledger: Option<&crate::outcomes::OutcomeLedger>,
+) -> Vec<(DiscoveredModel, i32, String)> {
+    rank_models_for_task_hybrid(
+        catalog,
+        task,
+        ledger,
+        crate::benchmark::OptimizationMode::Balanced,
+    )
+}
+
+pub fn rank_models_for_task_hybrid(
+    catalog: &Catalog,
+    task: TaskKind,
+    ledger: Option<&crate::outcomes::OutcomeLedger>,
+    mode: crate::benchmark::OptimizationMode,
 ) -> Vec<(DiscoveredModel, i32, String)> {
     let latency_by_provider: BTreeMap<_, _> = catalog
         .providers
@@ -611,10 +625,20 @@ pub fn rank_models_for_task_with_ledger(
             let adj = ledger
                 .map(|l| l.adjustment(m.provider.spec().slug, &m.id, task))
                 .unwrap_or(0);
+            let mode_adj = match mode {
+                crate::benchmark::OptimizationMode::Economy => (2 - i32::from(m.cost_tier)) * 55,
+                crate::benchmark::OptimizationMode::Balanced => 0,
+                crate::benchmark::OptimizationMode::Quality => {
+                    (i32::from(m.quality_score) - 75) * 3
+                }
+            };
             if adj != 0 {
                 rationale.push_str(&format!(" empirical={adj:+}"));
             }
-            (m.clone(), base_score + adj, rationale)
+            if mode_adj != 0 {
+                rationale.push_str(&format!(" mode={}({mode_adj:+})", mode.slug()));
+            }
+            (m.clone(), base_score + adj + mode_adj, rationale)
         })
         .collect();
 
@@ -624,6 +648,20 @@ pub fn rank_models_for_task_with_ledger(
 
 /// Evaluates all connected providers and all discovered models across all 16 tasks.
 pub fn evaluate_catalog(catalog: &Catalog, filter: Option<TaskKind>) -> EvaluationMatrix {
+    evaluate_catalog_hybrid(
+        catalog,
+        filter,
+        None,
+        crate::benchmark::OptimizationMode::Balanced,
+    )
+}
+
+pub fn evaluate_catalog_hybrid(
+    catalog: &Catalog,
+    filter: Option<TaskKind>,
+    ledger: Option<&crate::outcomes::OutcomeLedger>,
+    mode: crate::benchmark::OptimizationMode,
+) -> EvaluationMatrix {
     let latency_by_provider: BTreeMap<_, _> = catalog
         .providers
         .iter()
@@ -638,7 +676,7 @@ pub fn evaluate_catalog(catalog: &Catalog, filter: Option<TaskKind>) -> Evaluati
     let tasks = task_specs
         .into_iter()
         .map(|spec| {
-            let ranked = rank_models_for_task(catalog, spec.kind);
+            let ranked = rank_models_for_task_hybrid(catalog, spec.kind, ledger, mode);
             let mut candidates = ranked.into_iter().map(|(m, score, rationale)| {
                 let slug = m.provider.spec().slug.to_string();
                 let latency_ms = latency_by_provider.get(&m.provider).copied().flatten();

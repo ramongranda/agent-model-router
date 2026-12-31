@@ -1,6 +1,7 @@
+use crate::benchmark::{OptimizationMode, ecc_workflows_for_task};
 use crate::discovery::{Catalog, DiscoveredModel, Lane};
 use crate::outcomes::OutcomeLedger;
-use crate::tasks::{TaskKind, classify_task, rank_models_for_task_with_ledger};
+use crate::tasks::{TaskKind, classify_task, rank_models_for_task_hybrid};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -26,6 +27,7 @@ pub struct RouteDecision {
     pub fallbacks: Vec<DiscoveredModel>,
     pub cache_pinned: bool,
     pub escalated: bool,
+    pub ecc_workflows: Vec<String>,
     pub reason: String,
 }
 
@@ -43,26 +45,36 @@ pub struct RouterState {
     cooldowns: Mutex<HashMap<String, Instant>>,
     stats: Mutex<RoutingStats>,
     ledger: OutcomeLedger,
+    mode: OptimizationMode,
 }
 
 impl Default for RouterState {
     fn default() -> Self {
-        Self::with_ledger(OutcomeLedger::in_memory())
+        Self::with_ledger_and_mode(OutcomeLedger::in_memory(), OptimizationMode::Balanced)
     }
 }
 
 impl RouterState {
     pub fn with_ledger(ledger: OutcomeLedger) -> Self {
+        Self::with_ledger_and_mode(ledger, OptimizationMode::Balanced)
+    }
+
+    pub fn with_ledger_and_mode(ledger: OutcomeLedger, mode: OptimizationMode) -> Self {
         Self {
             session_pins: Mutex::new(HashMap::new()),
             cooldowns: Mutex::new(HashMap::new()),
             stats: Mutex::new(RoutingStats::default()),
             ledger,
+            mode,
         }
     }
 
     pub fn ledger(&self) -> &OutcomeLedger {
         &self.ledger
+    }
+
+    pub fn mode(&self) -> OptimizationMode {
+        self.mode
     }
 
     pub fn decide(&self, catalog: &Catalog, req: &RouteRequest) -> Result<RouteDecision, String> {
@@ -98,14 +110,16 @@ impl RouterState {
             }
             if let Some(exact) = find_exact_model(catalog, requested) {
                 let lane = exact.lanes.first().copied().unwrap_or(Lane::Balanced);
+                let task = default_task_for_lane(lane);
                 return Ok(RouteDecision {
-                    task: default_task_for_lane(lane),
+                    task,
                     lane,
                     model: exact,
                     score: 1000,
                     fallbacks: Vec::new(),
                     cache_pinned: false,
                     escalated: false,
+                    ecc_workflows: ecc_list(task),
                     reason: format!("explicit model '{requested}'"),
                 });
             }
@@ -133,6 +147,7 @@ impl RouterState {
                 fallbacks,
                 cache_pinned: true,
                 escalated: false,
+                ecc_workflows: ecc_list(pinned_task),
                 reason: "tool continuation pinned to active turn model for prompt cache"
                     .to_string(),
             });
@@ -185,7 +200,7 @@ impl RouterState {
         escalated: bool,
         reason: String,
     ) -> Result<RouteDecision, String> {
-        let mut ranked = rank_models_for_task_with_ledger(catalog, task, Some(&self.ledger));
+        let mut ranked = rank_models_for_task_hybrid(catalog, task, Some(&self.ledger), self.mode);
         if ranked.is_empty() {
             return Err(
                 "no models discovered; authenticate a provider with `amr auth key <provider>` or start Ollama"
@@ -233,6 +248,7 @@ impl RouterState {
             fallbacks,
             cache_pinned: false,
             escalated,
+            ecc_workflows: ecc_list(task),
             reason: format!("{reason}; score={score} ({eval_note})"),
         })
     }
@@ -289,6 +305,7 @@ impl RouterState {
             fallbacks: ordered,
             cache_pinned: false,
             escalated,
+            ecc_workflows: ecc_list(task),
             reason,
         })
     }
@@ -322,12 +339,19 @@ impl RouterState {
         task: TaskKind,
         exclude_id: &str,
     ) -> Vec<DiscoveredModel> {
-        rank_models_for_task_with_ledger(catalog, task, Some(&self.ledger))
+        rank_models_for_task_hybrid(catalog, task, Some(&self.ledger), self.mode)
             .into_iter()
             .map(|(m, _, _)| m)
             .filter(|m| m.id != exclude_id && !self.is_cooled_down(m))
             .collect()
     }
+}
+
+fn ecc_list(task: TaskKind) -> Vec<String> {
+    ecc_workflows_for_task(task)
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
 }
 
 fn default_task_for_lane(lane: Lane) -> TaskKind {

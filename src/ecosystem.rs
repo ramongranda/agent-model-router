@@ -1,6 +1,5 @@
 use crate::discovery::{Catalog, Lane};
 use crate::router::RoutingStats;
-use crate::tasks::evaluate_catalog;
 use crate::vault::{AuthMode, VaultEntry};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -39,6 +38,8 @@ pub struct RouterReport {
     pub updated_at: i64,
     pub listen_url: Option<String>,
     pub ok: bool,
+    pub mode: String,
+    pub hybrid_ecc: bool,
     pub amk_memory_connected: bool,
     pub checks: Vec<Check>,
     pub providers: Vec<ProviderSummary>,
@@ -79,6 +80,24 @@ pub fn build_report(
     stats: RoutingStats,
     listen_url: Option<String>,
     check_keyring: bool,
+) -> RouterReport {
+    build_report_hybrid(
+        catalog,
+        stats,
+        listen_url,
+        check_keyring,
+        None,
+        crate::benchmark::OptimizationMode::Balanced,
+    )
+}
+
+pub fn build_report_hybrid(
+    catalog: &Catalog,
+    stats: RoutingStats,
+    listen_url: Option<String>,
+    check_keyring: bool,
+    ledger: Option<&crate::outcomes::OutcomeLedger>,
+    mode: crate::benchmark::OptimizationMode,
 ) -> RouterReport {
     let mut checks = Vec::new();
     if check_keyring {
@@ -132,7 +151,7 @@ pub fn build_report(
         });
     }
 
-    let matrix = evaluate_catalog(catalog, None);
+    let matrix = crate::tasks::evaluate_catalog_hybrid(catalog, None, ledger, mode);
     let tasks: BTreeMap<String, Option<String>> = matrix
         .tasks
         .into_iter()
@@ -147,6 +166,8 @@ pub fn build_report(
         updated_at: Utc::now().timestamp(),
         listen_url,
         ok: healthy_providers > 0 && !has_error,
+        mode: mode.slug().to_string(),
+        hybrid_ecc: true,
         amk_memory_connected,
         checks,
         providers,

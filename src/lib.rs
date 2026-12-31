@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod benchmark;
 pub mod connect;
 pub mod discovery;
 pub mod ecosystem;

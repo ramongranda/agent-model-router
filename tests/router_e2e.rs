@@ -155,6 +155,10 @@ async fn end_to_end_discovery_routing_failover_and_studio_report() {
         .unwrap();
     assert_eq!(atlassian_resp.status(), StatusCode::OK);
     assert_eq!(atlassian_resp.headers()["x-amr-task"], "atlassian");
+    assert_eq!(
+        atlassian_resp.headers()["x-amr-ecc-workflow"],
+        "security-review,verification-loop"
+    );
     assert!(
         atlassian_resp.headers()["content-type"]
             .to_str()

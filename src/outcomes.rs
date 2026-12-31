@@ -117,6 +117,11 @@ impl OutcomeLedger {
         (reliability_bonus - failover_penalty + speed_bonus).clamp(-120, 60)
     }
 
+    pub fn has_entry(&self, provider: &str, model_id: &str, task: TaskKind) -> bool {
+        let key = outcome_key(provider, model_id, task);
+        self.entries.lock().unwrap().contains_key(&key)
+    }
+
     pub fn snapshot(&self) -> BTreeMap<String, ModelOutcome> {
         self.entries.lock().unwrap().clone()
     }

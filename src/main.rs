@@ -1,12 +1,13 @@
 use agent_model_router::auth;
+use agent_model_router::benchmark::{OptimizationMode, benchmark_unscored_models};
 use agent_model_router::connect;
 use agent_model_router::discovery::discover_all;
-use agent_model_router::ecosystem::{build_report, write_studio_report};
+use agent_model_router::ecosystem::{build_report_hybrid, write_studio_report};
 use agent_model_router::outcomes::{OutcomeLedger, sync_matrix_to_amk};
 use agent_model_router::providers::resolve_all;
 use agent_model_router::proxy::{ProxyState, serve};
 use agent_model_router::router::{RouteRequest, RouterState, RoutingStats};
-use agent_model_router::tasks::{ALL_TASKS, TaskKind, evaluate_catalog};
+use agent_model_router::tasks::{ALL_TASKS, TaskKind, evaluate_catalog_hybrid};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -15,7 +16,7 @@ use std::process::ExitCode;
 #[command(
     name = "amr",
     version,
-    about = "Zero-config local Rust model router for Codex, Copilot, Gemini, OpenCode and the Agent ecosystem"
+    about = "Zero-config local Rust model router with automatic hybrid ECC + deterministic evaluation"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -34,11 +35,23 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Evaluate every discovered model across all connected providers for each task type
+    /// Evaluate every discovered model across all connected providers using the automatic hybrid ECC + Rust model
     Evaluate {
         /// Optional single task slug (e.g. coding, testing, documentation, translation, device_control, atlassian, project_management)
         #[arg(long)]
         task: Option<String>,
+        /// Quality-vs-cost preset: economy, balanced (default), quality
+        #[arg(long, default_value = "balanced")]
+        mode: String,
+        /// Force fresh deterministic micro-benchmark even for models already in outcomes.json
+        #[arg(long)]
+        benchmark: bool,
+        /// Skip automatic micro-benchmarking of newly discovered unscored models
+        #[arg(long)]
+        no_benchmark: bool,
+        /// Publish the refreshed agent.router.v1 report to Agent Memory Studio (~/.agent-memory-studio/router.json)
+        #[arg(long)]
+        publish: bool,
         #[arg(long)]
         json: bool,
     },
@@ -47,12 +60,15 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Preview the deterministic routing decision for a prompt
+    /// Preview the deterministic routing decision and ECC workflow for a prompt
     Route {
         /// Prompt text to classify and route
         prompt: String,
         #[arg(long)]
         model: Option<String>,
+        /// Quality-vs-cost preset: economy, balanced (default), quality
+        #[arg(long, default_value = "balanced")]
+        mode: String,
         #[arg(long)]
         images: bool,
         #[arg(long)]
@@ -60,10 +76,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Start the local loopback HTTP router (OpenAI, Responses, Anthropic, Gemini)
+    /// Start the local loopback HTTP router (OpenAI, Responses, Anthropic, Gemini) with automatic hybrid ECC routing
     Serve {
         #[arg(long, default_value_t = 8787)]
         port: u16,
+        /// Quality-vs-cost preset: economy, balanced (default), quality
+        #[arg(long, default_value = "balanced")]
+        mode: String,
+        /// Skip automatic micro-benchmarking of newly discovered unscored models on startup
+        #[arg(long)]
+        no_benchmark: bool,
     },
     /// Print minimal connection settings for a coding agent client
     Connect {
@@ -77,9 +99,13 @@ enum Command {
         /// Bound repository path passed to `amk --repo`
         #[arg(long, default_value = ".")]
         repo: PathBuf,
+        #[arg(long, default_value = "balanced")]
+        mode: String,
     },
     /// Run health checks and publish sanitized telemetry for Agent Memory Studio
     Doctor {
+        #[arg(long, default_value = "balanced")]
+        mode: String,
         #[arg(long)]
         json: bool,
         #[arg(long)]
@@ -99,6 +125,11 @@ enum AuthCommand {
     Remove { provider: String },
 }
 
+fn parse_mode(raw: &str) -> Result<OptimizationMode, String> {
+    OptimizationMode::from_str_opt(raw)
+        .ok_or_else(|| format!("unknown mode '{raw}'; choose economy, balanced, or quality"))
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -113,16 +144,28 @@ async fn main() -> ExitCode {
             AuthCommand::Remove { provider } => auth::remove_credential(&provider),
         },
         Command::Discover { json } => run_discover(json).await,
-        Command::Evaluate { task, json } => run_evaluate(task, json).await,
+        Command::Evaluate {
+            task,
+            mode,
+            benchmark,
+            no_benchmark,
+            publish,
+            json,
+        } => run_evaluate(task, &mode, benchmark, no_benchmark, publish, json).await,
         Command::Tasks { json } => run_tasks(json),
         Command::Route {
             prompt,
             model,
+            mode,
             images,
             prior_failed,
             json,
-        } => run_route(prompt, model, images, prior_failed, json).await,
-        Command::Serve { port } => run_serve(port).await,
+        } => run_route(prompt, model, &mode, images, prior_failed, json).await,
+        Command::Serve {
+            port,
+            mode,
+            no_benchmark,
+        } => run_serve(port, &mode, no_benchmark).await,
         Command::Connect { client, url } => match connect::snippet(&client, &url) {
             Ok(text) => {
                 print!("{text}");
@@ -130,8 +173,12 @@ async fn main() -> ExitCode {
             }
             Err(e) => Err(e),
         },
-        Command::SyncMemory { repo } => run_sync_memory(repo).await,
-        Command::Doctor { json, publish } => run_doctor(json, publish).await,
+        Command::SyncMemory { repo, mode } => run_sync_memory(repo, &mode).await,
+        Command::Doctor {
+            mode,
+            json,
+            publish,
+        } => run_doctor(&mode, json, publish).await,
     };
 
     match result {
@@ -163,7 +210,15 @@ fn run_tasks(as_json: bool) -> Result<(), String> {
     Ok(())
 }
 
-async fn run_evaluate(task_filter: Option<String>, as_json: bool) -> Result<(), String> {
+async fn run_evaluate(
+    task_filter: Option<String>,
+    mode_raw: &str,
+    force_benchmark: bool,
+    no_benchmark: bool,
+    publish: bool,
+    as_json: bool,
+) -> Result<(), String> {
+    let mode = parse_mode(mode_raw)?;
     let filter = match task_filter {
         Some(raw) => Some(TaskKind::from_slug(&raw).ok_or_else(|| {
             format!("unknown task '{raw}'; run `amr tasks` to list supported task slugs")
@@ -172,7 +227,26 @@ async fn run_evaluate(task_filter: Option<String>, as_json: bool) -> Result<(), 
     };
     let providers = resolve_all(true);
     let catalog = discover_all(&providers).await;
-    let matrix = evaluate_catalog(&catalog, filter);
+    let ledger = OutcomeLedger::load_default();
+
+    // Hybrid model is ALWAYS ON by default: automatically micro-benchmarks newly discovered
+    // unscored models (or all when --benchmark is explicitly set), cached in outcomes.json.
+    if !no_benchmark && !catalog.models.is_empty() {
+        let _ = benchmark_unscored_models(&providers, &catalog, &ledger, force_benchmark).await;
+    }
+
+    let matrix = evaluate_catalog_hybrid(&catalog, filter, Some(&ledger), mode);
+    if publish {
+        let report = build_report_hybrid(
+            &catalog,
+            RoutingStats::default(),
+            None,
+            true,
+            Some(&ledger),
+            mode,
+        );
+        let _ = write_studio_report(&report);
+    }
 
     if as_json {
         println!(
@@ -183,8 +257,11 @@ async fn run_evaluate(task_filter: Option<String>, as_json: bool) -> Result<(), 
     }
 
     println!(
-        "Evaluated {} discovered model(s) across {}/{} healthy provider(s):\n",
-        matrix.total_models, matrix.healthy_providers, matrix.total_providers
+        "Hybrid ECC evaluation (mode={}) · {} discovered model(s) across {}/{} healthy provider(s):\n",
+        mode.slug(),
+        matrix.total_models,
+        matrix.healthy_providers,
+        matrix.total_providers
     );
     println!(
         "{:<20} {:<30} {:<7} RUNNER-UP",
@@ -242,13 +319,15 @@ async fn run_discover(as_json: bool) -> Result<(), String> {
 async fn run_route(
     prompt: String,
     model: Option<String>,
+    mode_raw: &str,
     images: bool,
     prior_failed: bool,
     as_json: bool,
 ) -> Result<(), String> {
+    let mode = parse_mode(mode_raw)?;
     let providers = resolve_all(true);
     let catalog = discover_all(&providers).await;
-    let router = RouterState::with_ledger(OutcomeLedger::load_default());
+    let router = RouterState::with_ledger_and_mode(OutcomeLedger::load_default(), mode);
     let decision = router.decide(
         &catalog,
         &RouteRequest {
@@ -269,12 +348,13 @@ async fn run_route(
         );
     } else {
         println!(
-            "task={} lane={:?} provider={} model={} score={} escalated={} reason={}",
+            "task={} lane={:?} provider={} model={} score={} ecc={} escalated={} reason={}",
             decision.task.spec().slug,
             decision.lane,
             decision.model.provider.spec().slug,
             decision.model.id,
             decision.score,
+            decision.ecc_workflows.join(","),
             decision.escalated,
             decision.reason
         );
@@ -282,22 +362,37 @@ async fn run_route(
     Ok(())
 }
 
-async fn run_serve(port: u16) -> Result<(), String> {
+async fn run_serve(port: u16, mode_raw: &str, no_benchmark: bool) -> Result<(), String> {
+    let mode = parse_mode(mode_raw)?;
     let providers = resolve_all(true);
     let catalog = discover_all(&providers).await;
+    let ledger = OutcomeLedger::load_default();
+    if !no_benchmark && !catalog.models.is_empty() {
+        let _ = benchmark_unscored_models(&providers, &catalog, &ledger, false).await;
+    }
     let state = ProxyState::with_router(
         providers,
         catalog.clone(),
-        RouterState::with_ledger(OutcomeLedger::load_default()),
+        RouterState::with_ledger_and_mode(ledger, mode),
     );
     let (url, mut handle) = serve(port, state.clone())
         .await
         .map_err(|e| format!("failed to bind loopback server: {e}"))?;
 
-    let report = build_report(&catalog, state.router.stats(), Some(url.clone()), false);
+    let report = build_report_hybrid(
+        &catalog,
+        state.router.stats(),
+        Some(url.clone()),
+        false,
+        Some(state.router.ledger()),
+        mode,
+    );
     let _ = write_studio_report(&report);
 
-    println!("Agent Model Router listening on {url}");
+    println!(
+        "Agent Model Router (hybrid ECC · mode={}) listening on {url}",
+        mode.slug()
+    );
     println!("  OpenAI Chat:      {url}/v1/chat/completions");
     println!("  OpenAI Responses: {url}/v1/responses");
     println!("  Anthropic:        {url}/v1/messages");
@@ -317,10 +412,12 @@ async fn run_serve(port: u16) -> Result<(), String> {
     }
 }
 
-async fn run_sync_memory(repo: PathBuf) -> Result<(), String> {
+async fn run_sync_memory(repo: PathBuf, mode_raw: &str) -> Result<(), String> {
+    let mode = parse_mode(mode_raw)?;
     let providers = resolve_all(true);
     let catalog = discover_all(&providers).await;
-    let matrix = evaluate_catalog(&catalog, None);
+    let ledger = OutcomeLedger::load_default();
+    let matrix = evaluate_catalog_hybrid(&catalog, None, Some(&ledger), mode);
     let out = sync_matrix_to_amk(&repo, &matrix).await?;
     if !out.is_empty() {
         println!("{out}");
@@ -328,10 +425,19 @@ async fn run_sync_memory(repo: PathBuf) -> Result<(), String> {
     Ok(())
 }
 
-async fn run_doctor(as_json: bool, publish: bool) -> Result<(), String> {
+async fn run_doctor(mode_raw: &str, as_json: bool, publish: bool) -> Result<(), String> {
+    let mode = parse_mode(mode_raw)?;
     let providers = resolve_all(true);
     let catalog = discover_all(&providers).await;
-    let report = build_report(&catalog, RoutingStats::default(), None, true);
+    let ledger = OutcomeLedger::load_default();
+    let report = build_report_hybrid(
+        &catalog,
+        RoutingStats::default(),
+        None,
+        true,
+        Some(&ledger),
+        mode,
+    );
     if publish {
         let _ = write_studio_report(&report);
     }
@@ -341,7 +447,10 @@ async fn run_doctor(as_json: bool, publish: bool) -> Result<(), String> {
             serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
         );
     } else {
-        println!("Agent Model Router doctor (ok={})", report.ok);
+        println!(
+            "Agent Model Router doctor (ok={} · mode={} · hybrid_ecc={})",
+            report.ok, report.mode, report.hybrid_ecc
+        );
         for c in &report.checks {
             println!("  [{:<5}] {:<24} {}", c.status, c.name, c.detail);
         }

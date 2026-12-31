@@ -466,6 +466,11 @@ fn attach_routing_headers(
     insert_header(headers, "x-amr-lane", &format!("{lane:?}").to_lowercase());
     insert_header(
         headers,
+        "x-amr-ecc-workflow",
+        &crate::benchmark::ecc_workflows_for_task(task).join(","),
+    );
+    insert_header(
+        headers,
         "x-amr-cache-pinned",
         if cache_pinned { "true" } else { "false" },
     );
